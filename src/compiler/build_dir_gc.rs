@@ -1095,7 +1095,12 @@ fn last_project_use(dir: &Path) -> CargoResult<FileTime> {
 fn remove_project(targets: &Path, dir: &Path, removed: &mut Removed) -> CargoResult<bool> {
     let mut _locks = Vec::new();
     let mut lock_files = Vec::new();
-    for entry in fs::read_dir(dir)? {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
         let path = entry?.path();
         let is_checkout_lock = path
             .file_name()

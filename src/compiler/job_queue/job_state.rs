@@ -1,14 +1,15 @@
 //! See [`JobState`].
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::marker;
 use std::mem::DropGuard;
 use std::sync::Arc;
 
 use cargo_util::ProcessBuilder;
 
+use crate::compiler::admission::AdmissionPermit;
 use crate::compiler::future_incompat::FutureBreakageItem;
-use crate::compiler::locking::{LockKey, ReuseStatus, UnitAccess};
+use crate::compiler::locking::{LockKey, PreAcquiredExclusive, ReuseStatus, UnitAccess};
 use crate::compiler::timings::SectionTiming;
 use crate::context::WarningHandling;
 use crate::util::Queue;
@@ -56,6 +57,15 @@ pub struct JobState<'a, 'gctx> {
     /// Manages locks for build units when fine grain locking is enabled.
     lock_manager: Arc<LockManager>,
 
+    /// Optional cross-process admission permit owned for the duration of a
+    /// Dirty worker job (dropped before final completion notification,
+    /// including on errors and panics).
+    admission_permit: RefCell<Option<AdmissionPermit>>,
+
+    /// Exclusive unit lock pre-acquired by `DrainState` before spawning the
+    /// worker thread when cross-process admission is active.
+    pre_acquired_lock: RefCell<Option<PreAcquiredExclusive>>,
+
     warning_handling: WarningHandling,
 
     // Historical versions of Cargo made use of the `'a` argument here, so to
@@ -70,6 +80,8 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         output: Option<&'a DiagDedupe<'gctx>>,
         rmeta_required: bool,
         lock_manager: Arc<LockManager>,
+        admission_permit: Option<AdmissionPermit>,
+        pre_acquired_lock: Option<PreAcquiredExclusive>,
         warning_handling: WarningHandling,
     ) -> Self {
         Self {
@@ -78,6 +90,8 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             output,
             rmeta_required: Cell::new(rmeta_required),
             lock_manager,
+            admission_permit: RefCell::new(admission_permit),
+            pre_acquired_lock: RefCell::new(pre_acquired_lock),
             warning_handling,
             _marker: marker::PhantomData,
         }
@@ -158,6 +172,10 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             .push(Message::Finish(self.id, Artifact::Metadata, Ok(())));
     }
 
+    pub fn take_pre_acquired_exclusive(&self) -> Option<PreAcquiredExclusive> {
+        self.pre_acquired_lock.borrow_mut().take()
+    }
+
     pub fn lock_exclusive(&self, lock: &LockKey) -> CargoResult<()> {
         self.lock_manager.lock(lock)
     }
@@ -183,7 +201,8 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
     }
 
     /// Reports the peak resident set size (in bytes) of this unit's process,
-    /// for the `--timings` report.
+    /// feeding cross-process admission memory learning and (when `-Zmem-stats`
+    /// is enabled) the `--timings` / build-analysis report.
     pub fn peak_memory(&self, bytes: u64) {
         self.messages.push(Message::PeakMemory(self.id, bytes));
     }
@@ -191,16 +210,21 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
     /// Drives a [`Job`] to finish. This ensures that a [`Message::Finish`] is
     /// sent even if our job panics.
     pub(super) fn run_to_finish(self, job: Job) {
-        // Use a DropGuard to guarantee that
-        // a `Finish` message is sent even if our job panics.
-        // We shouldn't panic unless there's a bug in Cargo,
-        // so we just need to make sure nothing hangs by accident.
+        // Use a DropGuard to guarantee that pre-acquired locks and admission
+        // permits are released and a `Finish` message is sent even on panic.
         let on_panic = DropGuard::new((), |()| {
+            drop(self.pre_acquired_lock.borrow_mut().take());
+            drop(self.admission_permit.borrow_mut().take());
             let err = Err(anyhow::format_err!("worker panicked"));
             self.messages
                 .push(Message::Finish(self.id, Artifact::All, err));
         });
         let result = job.run(&self);
+        // Release any unconsumed lock guard and the admission permit BEFORE
+        // sending `Message::Finish(All)` so the OS slot lock is already free
+        // when the scheduler wakes up.
+        drop(self.pre_acquired_lock.borrow_mut().take());
+        drop(self.admission_permit.borrow_mut().take());
 
         // If the `rmeta_required` wasn't consumed but it was set
         // previously, then we either have:

@@ -5,6 +5,7 @@ use std::mem;
 
 use super::JobState;
 use crate::compiler::fingerprint::DirtyReason;
+use crate::compiler::locking::UnitLockSpec;
 use crate::util::CargoResult;
 
 /// Represents a unit of [`Work`] with a [`Freshness`] for caller
@@ -12,6 +13,7 @@ use crate::util::CargoResult;
 pub struct Job {
     work: Work,
     fresh: Freshness,
+    unit_lock: Option<UnitLockSpec>,
 }
 
 /// The basic unit of work.
@@ -56,6 +58,7 @@ impl Job {
         Job {
             work: Work::noop(),
             fresh: Freshness::Fresh,
+            unit_lock: None,
         }
     }
 
@@ -64,7 +67,18 @@ impl Job {
         Job {
             work,
             fresh: Freshness::Dirty(dirty_reason),
+            unit_lock: None,
         }
+    }
+
+    /// Attaches a fine-grain unit lock specification so `DrainState` can probe
+    /// non-blocking unit readiness when cross-process admission is enabled.
+    pub fn set_unit_lock(&mut self, spec: UnitLockSpec) {
+        self.unit_lock = Some(spec);
+    }
+
+    pub fn unit_lock(&self) -> Option<&UnitLockSpec> {
+        self.unit_lock.as_ref()
     }
 
     /// Consumes this job by running it, returning the result of the

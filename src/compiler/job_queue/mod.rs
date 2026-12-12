@@ -119,7 +119,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::{self, Scope};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, io};
 
 use anyhow::{Context as _, format_err};
@@ -135,7 +135,12 @@ use super::BuildRunner;
 use super::CompileMode;
 use super::Unit;
 use super::UnitIndex;
+use super::admission::{
+    self, AdmissionController, AdmissionPermit, CandidateAdmission, STARVATION_THRESHOLD,
+    UnitEstimate, WAIT_PROGRESS_DELAY, WaitReason,
+};
 use super::custom_build::Severity;
+use super::locking::{self, PreAcquiredExclusive, UnitReadiness};
 use super::timings::SectionTiming;
 use super::timings::Timings;
 use crate::compiler::descriptive_pkg_name;
@@ -182,6 +187,10 @@ struct DrainState<'gctx> {
     /// Count of warnings, used to print a summary after the job succeeds
     warning_count: HashMap<JobId, WarningCount>,
     active: HashMap<JobId, Unit>,
+    /// Subset of `active` corresponding to spawned Dirty worker jobs (used
+    /// for jobserver concurrency accounting when admission is active, since
+    /// synchronous Fresh jobs also reside briefly in `active`).
+    active_dirty: HashSet<JobId>,
     compiled: HashSet<PackageId>,
     documented: HashSet<PackageId>,
     scraped: HashSet<PackageId>,
@@ -201,6 +210,31 @@ struct DrainState<'gctx> {
     /// as we share the implicit token given to this Cargo process with a
     /// single rustc process.
     tokens: Vec<Acquired>,
+    /// Number of outstanding `jobserver_helper.request_token()` calls whose
+    /// `Message::Token` has not yet arrived (decremented on both Ok and Err).
+    tokens_requested: usize,
+
+    /// Cross-process global concurrency & memory admission controller.
+    admission: Option<Arc<AdmissionController>>,
+    /// Cached per-unit memory estimates for units in this build.
+    unit_estimates: HashMap<Unit, UnitEstimate>,
+    /// Peak RSS samples received via `Message::PeakMemory` before `Finish(All)`
+    /// determines whether the unit succeeded or failed.
+    observed_peaks: HashMap<JobId, u64>,
+    /// Most recent reason admission deferred a pending Dirty job.
+    admission_deferred: Option<WaitReason>,
+    /// Earliest time to re-probe admission (prevents rescanning on every
+    /// stdout/stderr/diagnostic message while throttled).
+    admission_retry_at: Option<Instant>,
+    admission_retry_attempt: u32,
+    admission_wait_since: Option<Instant>,
+    /// Monotonic wait start for the current highest-priority memory-deferred
+    /// unit (best-effort local starvation mitigation).
+    head_mem_wait: Option<(Unit, Instant)>,
+    /// Per-unit non-blocking lock contention retry state (tracked separately
+    /// from admission deferral so admission backpressure never burns unit-lock
+    /// timeout budgets and contended units never hold permits or tokens).
+    unit_lock_wait: HashMap<Unit, UnitLockWait>,
 
     /// The list of jobs that we have not yet started executing, but have
     /// retrieved from the `queue`. We eagerly pull jobs off the main queue to
@@ -211,6 +245,13 @@ struct DrainState<'gctx> {
     /// How many jobs we've finished
     finished: usize,
     per_package_future_incompat_reports: Vec<FutureIncompatReportPackage>,
+}
+
+struct UnitLockWait {
+    retry_at: Instant,
+    backoff: Duration,
+    lock_wait_elapsed: Duration,
+    stalled_lock_wait: Duration,
 }
 
 /// Count of warnings, used to print a summary after the job succeeds
@@ -390,7 +431,8 @@ enum Message {
     Finish(JobId, Artifact, CargoResult<()>),
     FutureIncompatReport(JobId, Vec<FutureBreakageItem>),
     SectionTiming(JobId, SectionTiming),
-    /// Peak resident set size (in bytes) of a unit's process, for `--timings`.
+    /// Peak resident set size (in bytes) of a unit's process, feeding
+    /// cross-process admission memory learning and (with `-Zmem-stats`) `--timings`.
     PeakMemory(JobId, u64),
     UnusedExterns(JobId, std::collections::BTreeSet<InternedString>),
 }
@@ -505,6 +547,7 @@ impl<'gctx> JobQueue<'gctx> {
             diag_dedupe: DiagDedupe::new(build_runner.bcx.gctx),
             warning_count: HashMap::default(),
             active: HashMap::default(),
+            active_dirty: HashSet::default(),
             compiled: HashSet::default(),
             documented: HashSet::default(),
             scraped: HashSet::default(),
@@ -519,6 +562,16 @@ impl<'gctx> JobQueue<'gctx> {
                 .map(|(unit, &index)| (index, unit.clone()))
                 .collect(),
             tokens: Vec::new(),
+            tokens_requested: 0,
+            admission: build_runner.admission.clone(),
+            unit_estimates: HashMap::default(),
+            observed_peaks: HashMap::default(),
+            admission_deferred: None,
+            admission_retry_at: None,
+            admission_retry_attempt: 0,
+            admission_wait_since: None,
+            head_mem_wait: None,
+            unit_lock_wait: HashMap::default(),
             pending_queue: Vec::new(),
             print: DiagnosticPrinter::new(
                 build_runner.bcx.gctx,
@@ -560,58 +613,428 @@ impl<'gctx> JobQueue<'gctx> {
 }
 
 impl<'gctx> DrainState<'gctx> {
+    const MAX_FRESH_BATCH: usize = 64;
+    const MAX_BYPASS_CANDIDATES: usize = 32;
+
     fn spawn_work_if_possible<'s>(
         &mut self,
         build_runner: &mut BuildRunner<'_, '_>,
         jobserver_helper: &HelperThread,
         scope: &'s Scope<'s, '_>,
-    ) -> CargoResult<()> {
-        // Dequeue as much work as we can, learning about everything
-        // possible that can run. Note that this is also the point where we
-        // start requesting job tokens. Each job after the first needs to
-        // request a token.
+        errors: &mut ErrorsDuringDrain,
+    ) {
+        if let Some(admission) = self.admission.clone() {
+            self.spawn_work_with_admission(&admission, build_runner, jobserver_helper, scope, errors);
+            return;
+        }
+
+        // Unmodified stock scheduling path when cross-process admission is
+        // disabled (`CARGO_FORK_ISOLATED=1`, `build.admission.enabled = false`,
+        // or unsupported filesystem).
         while let Some((unit, job, priority)) = self.queue.dequeue() {
-            // We want to keep the pieces of work in the `pending_queue` sorted
-            // by their priorities, and insert the current job at its correctly
-            // sorted position: following the lower priority jobs, and the ones
-            // with the same priority (since they were dequeued before the
-            // current one, we also keep that relation).
             let idx = self
                 .pending_queue
                 .partition_point(|&(_, _, p)| p <= priority);
             self.pending_queue.insert(idx, (unit, job, priority));
             if self.active.len() + self.pending_queue.len() > 1 {
                 jobserver_helper.request_token();
+                self.tokens_requested += 1;
             }
         }
 
-        // Now that we've learned of all possible work that we can execute
-        // try to spawn it so long as we've got a jobserver token which says
-        // we're able to perform some parallel work.
-        // The `pending_queue` is sorted in ascending priority order, and we
-        // remove items from its end to schedule the highest priority items
-        // sooner.
         while self.has_extra_tokens() && !self.pending_queue.is_empty() {
             let (unit, job, _) = self.pending_queue.pop().unwrap();
             *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
-            // Print out some nice progress information.
-            // NOTE: An error here will drop the job without starting it.
-            // That should be OK, since we want to exit as soon as
-            // possible during an error.
-            self.note_working_on(
+            if let Err(e) = self.note_working_on(
                 build_runner.bcx.gctx,
                 build_runner.bcx.ws.root(),
                 &unit,
                 job.freshness(),
-            )?;
-            self.run(&unit, job, build_runner, scope);
+            ) {
+                self.handle_error(&mut build_runner.bcx.gctx.shell(), errors, e);
+                return;
+            }
+            self.run(&unit, job, None, None, build_runner, scope);
+        }
+    }
+
+    fn spawn_work_with_admission<'s>(
+        &mut self,
+        admission: &Arc<AdmissionController>,
+        build_runner: &mut BuildRunner<'_, '_>,
+        jobserver_helper: &HelperThread,
+        scope: &'s Scope<'s, '_>,
+        errors: &mut ErrorsDuringDrain,
+    ) {
+        // 1. Dequeue all dependency-ready units into `pending_queue`, keeping
+        //    ascending priority order. Jobserver tokens are requested on demand
+        //    below rather than eagerly per dequeued unit.
+        while let Some((unit, job, priority)) = self.queue.dequeue() {
+            let idx = self
+                .pending_queue
+                .partition_point(|&(_, _, p)| p <= priority);
+            self.pending_queue.insert(idx, (unit, job, priority));
         }
 
+        // 2. Drain ready Fresh jobs synchronously in a bounded batch (highest
+        //    priority first) so Fresh units behind a deferred Dirty unit make
+        //    immediate progress without starving the bounded worker message
+        //    queue.
+        let mut fresh_ran = 0usize;
+        while fresh_ran < Self::MAX_FRESH_BATCH {
+            let Some(idx) = self
+                .pending_queue
+                .iter()
+                .rposition(|(_, job, _)| job.freshness().is_fresh())
+            else {
+                break;
+            };
+            let (unit, job, _) = self.pending_queue.remove(idx);
+            *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
+            if let Err(e) = self.note_working_on(
+                build_runner.bcx.gctx,
+                build_runner.bcx.ws.root(),
+                &unit,
+                job.freshness(),
+            ) {
+                self.handle_error(&mut build_runner.bcx.gctx.shell(), errors, e);
+                return;
+            }
+            self.run(&unit, job, None, None, build_runner, scope);
+            fresh_ran += 1;
+        }
+
+        // 3. Admit and spawn Dirty jobs while local jobserver capacity allows.
+        while self.has_dirty_token() {
+            if self
+                .admission_retry_at
+                .is_some_and(|retry_at| Instant::now() < retry_at)
+            {
+                break;
+            }
+            let Some((head_unit, candidate_indices, candidate_estimates)) =
+                self.collect_dirty_candidates(admission, build_runner)
+            else {
+                self.head_mem_wait = None;
+                self.admission_deferred = None;
+                self.admission_retry_at = None;
+                self.admission_retry_attempt = 0;
+                self.admission_wait_since = None;
+                break;
+            };
+
+            self.admission_deferred = None;
+            self.admission_retry_at = None;
+
+            match admission.try_acquire_any(&candidate_estimates) {
+                CandidateAdmission::Granted {
+                    candidate_pos,
+                    permit,
+                } => {
+                    let pending_idx = candidate_indices[candidate_pos];
+                    let candidate_unit = self.pending_queue[pending_idx].0.clone();
+
+                    // Probe non-blocking unit readiness BEFORE committing
+                    // worker threads, jobserver tokens, or `Compiling` status.
+                    // If contended, immediately drop `permit` and defer this
+                    // unit so neither an admission slot nor a jobserver token
+                    // is held across unit-lock waits.
+                    let (final_permit, pre_lock) =
+                        if let Some(spec) = self.pending_queue[pending_idx].1.unit_lock().cloned() {
+                            match build_runner.lock_manager.try_acquire_unit_nonblocking(&spec) {
+                                Ok(UnitReadiness::ExclusiveAcquired(pre)) => {
+                                    (Some(permit), Some(pre))
+                                }
+                                Ok(UnitReadiness::SharedReuse) => {
+                                    // Reuse executes no compiler; release slot immediately.
+                                    drop(permit);
+                                    (None, None)
+                                }
+                                Ok(UnitReadiness::Contended { stalled_reason }) => {
+                                    drop(permit);
+                                    if let Err(timeout_err) = self.record_unit_lock_contention(
+                                        &candidate_unit,
+                                        &spec.lock,
+                                        stalled_reason,
+                                    ) {
+                                        if self.fail_pending_unit(
+                                            pending_idx,
+                                            timeout_err,
+                                            build_runner,
+                                            errors,
+                                        ) {
+                                            continue;
+                                        }
+                                        return;
+                                    }
+                                    // Try other non-contended pending units immediately.
+                                    continue;
+                                }
+                                Err(probe_err) => {
+                                    drop(permit);
+                                    if self.fail_pending_unit(
+                                        pending_idx,
+                                        probe_err,
+                                        build_runner,
+                                        errors,
+                                    ) {
+                                        continue;
+                                    }
+                                    return;
+                                }
+                            }
+                        } else {
+                            (Some(permit), None)
+                        };
+
+                    self.unit_lock_wait.remove(&candidate_unit);
+                    if candidate_pos == 0 {
+                        self.head_mem_wait = None;
+                    } else if self
+                        .head_mem_wait
+                        .as_ref()
+                        .is_none_or(|(u, _)| u != &head_unit)
+                    {
+                        self.head_mem_wait = Some((head_unit, Instant::now()));
+                    }
+                    self.admission_retry_attempt = 0;
+                    self.admission_wait_since = None;
+
+                    let (unit, job, _) = self.pending_queue.remove(pending_idx);
+                    *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
+                    // If `note_working_on` returns Err, both `pre_lock` and
+                    // `final_permit` drop automatically via RAII.
+                    if let Err(e) = self.note_working_on(
+                        build_runner.bcx.gctx,
+                        build_runner.bcx.ws.root(),
+                        &unit,
+                        job.freshness(),
+                    ) {
+                        self.handle_error(&mut build_runner.bcx.gctx.shell(), errors, e);
+                        return;
+                    }
+                    self.run(&unit, job, final_permit, pre_lock, build_runner, scope);
+                }
+                CandidateAdmission::Deferred(reason) => {
+                    self.record_admission_deferral(reason, head_unit);
+                    break;
+                }
+            }
+        }
+
+        // 4. Demand-driven bounded jobserver requests: if more Dirty work is
+        //    pending, we currently have no spare local token, no helper
+        //    request is in flight, and any deferral backoff has expired, check
+        //    read-only admission capacity before requesting one token.
+        if !self.has_dirty_token() && self.tokens_requested == 0 {
+            let retry_due = self
+                .admission_retry_at
+                .is_none_or(|retry_at| Instant::now() >= retry_at);
+            if retry_due {
+                if let Some((head_unit, _, candidate_estimates)) =
+                    self.collect_dirty_candidates(admission, build_runner)
+                {
+                    self.admission_deferred = None;
+                    self.admission_retry_at = None;
+                    match admission.capacity_hint(&candidate_estimates) {
+                        None => {
+                            jobserver_helper.request_token();
+                            self.tokens_requested += 1;
+                        }
+                        Some(reason) => {
+                            self.record_admission_deferral(reason, head_unit);
+                        }
+                    }
+                } else {
+                    self.admission_deferred = None;
+                    self.admission_retry_at = None;
+                }
+            }
+        }
+    }
+
+    /// Removes a pending unit that failed during pre-spawn probing (such as a
+    /// unit-lock timeout or I/O error), records its error, and returns whether
+    /// scheduling should continue (`--keep-going`).
+    fn fail_pending_unit(
+        &mut self,
+        pending_idx: usize,
+        err: anyhow::Error,
+        build_runner: &BuildRunner<'_, '_>,
+        errors: &mut ErrorsDuringDrain,
+    ) -> bool {
+        let (unit, _, _) = self.pending_queue.remove(pending_idx);
+        self.unit_lock_wait.remove(&unit);
+        if self
+            .head_mem_wait
+            .as_ref()
+            .is_some_and(|(u, _)| u == &unit)
+        {
+            self.head_mem_wait = None;
+        }
+        *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
+        self.finished += 1;
+        self.handle_error(
+            &mut build_runner.bcx.gctx.shell(),
+            errors,
+            ErrorToHandle {
+                error: err,
+                print_always: true,
+            },
+        );
+        build_runner.bcx.build_config.keep_going
+    }
+
+    fn record_unit_lock_contention(
+        &mut self,
+        unit: &Unit,
+        lock: &locking::LockKey,
+        stalled_reason: Option<&'static str>,
+    ) -> CargoResult<()> {
+        let reuse_timeout = locking::lock_reuse_timeout();
+        let wait_timeout = locking::lock_wait_timeout(reuse_timeout);
+        let entry = self
+            .unit_lock_wait
+            .entry(unit.clone())
+            .or_insert_with(|| UnitLockWait {
+                retry_at: Instant::now(),
+                backoff: Duration::from_millis(10),
+                lock_wait_elapsed: Duration::ZERO,
+                stalled_lock_wait: Duration::ZERO,
+            });
+
+        if let Some(reason) = stalled_reason {
+            if entry.stalled_lock_wait >= reuse_timeout {
+                let elapsed = entry.stalled_lock_wait;
+                anyhow::bail!(
+                    "timed out after {elapsed:?} waiting for exclusive lock on `{lock}`: \
+                     unit is held by another build and cannot be reused ({reason}); \
+                     retry with `CARGO_SHARE_WORKSPACE_UNITS=0` or `CARGO_FORK_ISOLATED=1`"
+                );
+            }
+        }
+        if entry.lock_wait_elapsed >= wait_timeout {
+            let elapsed = entry.lock_wait_elapsed;
+            anyhow::bail!(
+                "timed out after {elapsed:?} waiting for lock on `{lock}`; \
+                 retry with `CARGO_SHARE_WORKSPACE_UNITS=0` or `CARGO_FORK_ISOLATED=1`"
+            );
+        }
+
+        let remaining = match stalled_reason {
+            Some(_) => reuse_timeout
+                .saturating_sub(entry.stalled_lock_wait)
+                .min(wait_timeout.saturating_sub(entry.lock_wait_elapsed)),
+            None => wait_timeout.saturating_sub(entry.lock_wait_elapsed),
+        };
+        let sleep_for = entry.backoff.min(remaining).max(Duration::from_millis(1));
+        entry.lock_wait_elapsed = entry.lock_wait_elapsed.saturating_add(sleep_for);
+        if stalled_reason.is_some() {
+            entry.stalled_lock_wait = entry.stalled_lock_wait.saturating_add(sleep_for);
+        }
+        entry.retry_at = Instant::now() + sleep_for;
+        entry.backoff = (entry.backoff * 2).min(Duration::from_secs(1));
         Ok(())
+    }
+
+    fn collect_dirty_candidates(
+        &mut self,
+        admission: &AdmissionController,
+        build_runner: &BuildRunner<'_, '_>,
+    ) -> Option<(Unit, Vec<usize>, Vec<UnitEstimate>)> {
+        let now = Instant::now();
+        let is_eligible = |unit: &Unit, job: &Job, wait: &HashMap<Unit, UnitLockWait>| {
+            job.freshness().is_dirty() && wait.get(unit).is_none_or(|w| now >= w.retry_at)
+        };
+
+        let head_idx = self
+            .pending_queue
+            .iter()
+            .rposition(|(unit, job, _)| is_eligible(unit, job, &self.unit_lock_wait))?;
+        let head_unit = self.pending_queue[head_idx].0.clone();
+        let head_est = self.estimate_for_unit(&head_unit, admission, build_runner);
+
+        let starved = self
+            .head_mem_wait
+            .as_ref()
+            .is_some_and(|(u, since)| u == &head_unit && since.elapsed() >= STARVATION_THRESHOLD);
+
+        let mut indices = vec![head_idx];
+        let mut estimates = vec![head_est.clone()];
+
+        if !starved {
+            for idx in (0..head_idx).rev() {
+                if indices.len() > Self::MAX_BYPASS_CANDIDATES {
+                    break;
+                }
+                let (ref unit, ref job, _) = self.pending_queue[idx];
+                if !is_eligible(unit, job, &self.unit_lock_wait) {
+                    continue;
+                }
+                let unit_owned = unit.clone();
+                let est = self.estimate_for_unit(&unit_owned, admission, build_runner);
+                if est.estimated_bytes < head_est.estimated_bytes {
+                    indices.push(idx);
+                    estimates.push(est);
+                }
+            }
+        }
+
+        Some((head_unit, indices, estimates))
+    }
+
+    fn next_retry_at(&self) -> Option<Instant> {
+        // When we have no free local dirty token AND a jobserver token request
+        // is already in flight, neither Step 3 nor Step 4 can act until
+        // `Message::Token` or `Message::Finish` arrives.
+        if !self.has_dirty_token() && self.tokens_requested > 0 {
+            return None;
+        }
+        // When cross-process admission itself is backing off, waking earlier
+        // for an expired unit-lock deadline cannot probe or spawn anything.
+        if let Some(adm_retry) = self.admission_retry_at {
+            return Some(adm_retry);
+        }
+        self.unit_lock_wait.values().map(|w| w.retry_at).min()
+    }
+
+    fn estimate_for_unit(
+        &mut self,
+        unit: &Unit,
+        admission: &AdmissionController,
+        build_runner: &BuildRunner<'_, '_>,
+    ) -> UnitEstimate {
+        self.unit_estimates
+            .entry(unit.clone())
+            .or_insert_with(|| admission.estimate_unit(unit, build_runner.bcx))
+            .clone()
+    }
+
+    fn record_admission_deferral(&mut self, reason: WaitReason, head_unit: Unit) {
+        self.admission_deferred = Some(reason);
+        self.admission_wait_since.get_or_insert_with(Instant::now);
+        if reason.is_memory() {
+            if self
+                .head_mem_wait
+                .as_ref()
+                .is_none_or(|(u, _)| u != &head_unit)
+            {
+                self.head_mem_wait = Some((head_unit, Instant::now()));
+            }
+        } else {
+            self.head_mem_wait = None;
+        }
+        let delay = admission::jittered_retry_delay(self.admission_retry_attempt);
+        self.admission_retry_attempt = self.admission_retry_attempt.saturating_add(1);
+        self.admission_retry_at = Some(Instant::now() + delay);
     }
 
     fn has_extra_tokens(&self) -> bool {
         self.active.len() < self.tokens.len() + 1
+    }
+
+    fn has_dirty_token(&self) -> bool {
+        self.active_dirty.len() < self.tokens.len() + 1
     }
 
     fn handle_event(
@@ -683,6 +1106,23 @@ impl<'gctx> DrainState<'gctx> {
                         trace!("end: {:?}", id);
                         self.finished += 1;
                         let unit = self.active.remove(&id).unwrap();
+                        let was_dirty = self.active_dirty.remove(&id);
+                        let peak = self.observed_peaks.remove(&id);
+                        if let (Some(admission), Some(bytes)) = (&self.admission, peak) {
+                            let est = self
+                                .unit_estimates
+                                .get(&unit)
+                                .cloned()
+                                .unwrap_or_else(|| admission.estimate_unit(&unit, build_runner.bcx));
+                            admission.observe_peak(&est, bytes, result.is_ok());
+                        }
+                        if was_dirty {
+                            // Local completion freed a slot/memory; allow immediate
+                            // re-probing on the next scheduler pass.
+                            self.admission_deferred = None;
+                            self.admission_retry_at = None;
+                            self.admission_retry_attempt = 0;
+                        }
                         // An error could add an entry for a `Unit`
                         // with 0 warnings but having fixable
                         // warnings be disallowed
@@ -759,6 +1199,8 @@ impl<'gctx> DrainState<'gctx> {
                     .record_unused_externs_for_unit(unit, unused_externs);
             }
             Message::Token(acquired_token) => {
+                // Decrement outstanding requests for BOTH Ok and Err responses.
+                self.tokens_requested = self.tokens_requested.saturating_sub(1);
                 let token = acquired_token.context("failed to acquire jobserver token")?;
                 self.tokens.push(token);
             }
@@ -766,7 +1208,18 @@ impl<'gctx> DrainState<'gctx> {
                 self.timings.unit_section_timing(build_runner, id, &section);
             }
             Message::PeakMemory(id, bytes) => {
-                self.timings.unit_peak_memory(build_runner, id, bytes);
+                if self.admission.is_some() {
+                    self.observed_peaks
+                        .entry(id)
+                        .and_modify(|v| *v = (*v).max(bytes))
+                        .or_insert(bytes);
+                }
+                // Keep `--timings` / `-Zbuild-analysis` publication strictly
+                // gated on `-Zmem-stats` so admission RSS learning never alters
+                // timing or build-log output.
+                if build_runner.bcx.capture_rusage() {
+                    self.timings.unit_peak_memory(build_runner, id, bytes);
+                }
             }
         }
 
@@ -774,18 +1227,48 @@ impl<'gctx> DrainState<'gctx> {
     }
 
     // This will also tick the progress bar as appropriate
-    fn wait_for_events(&mut self) -> Vec<Message> {
+    fn wait_for_events(&mut self, can_spawn_more: bool) -> Vec<Message> {
+        let needed_tokens = if self.admission.is_some() {
+            self.active_dirty.len().saturating_sub(1)
+        } else {
+            self.active.len().saturating_sub(1)
+        };
+        self.tokens.truncate(needed_tokens);
+
         // Drain all events at once to avoid displaying the progress bar
         // unnecessarily. If there's no events we actually block waiting for
         // an event, but we keep a "heartbeat" going to allow `record_cpu`
-        // to run above to calculate CPU usage over time. To do this we
-        // listen for a message with a timeout, and on timeout we run the
-        // previous parts of the loop again.
+        // to run above to calculate CPU usage over time. When cross-process
+        // admission has deferred pending work, we also wake at the bounded
+        // `admission_retry_at` deadline and return to `drain_the_queue`.
         let mut events = self.messages.try_pop_all();
         if events.is_empty() {
             loop {
                 self.tick_progress();
-                self.tokens.truncate(self.active.len() - 1);
+                self.tokens.truncate(needed_tokens);
+                if can_spawn_more {
+                    if let Some(retry_at) = self.next_retry_at() {
+                        let now = Instant::now();
+                        if now >= retry_at {
+                            break;
+                        }
+                        let wait = retry_at
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(500));
+                        match self.messages.pop(wait) {
+                            Some(message) => {
+                                events.push(message);
+                                break;
+                            }
+                            None => {
+                                if Instant::now() >= retry_at {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
                 match self.messages.pop(Duration::from_millis(500)) {
                     Some(message) => {
                         events.push(message);
@@ -828,30 +1311,50 @@ impl<'gctx> DrainState<'gctx> {
         // must be handled in such a way that the loop is still allowed to
         // drain event messages.
         loop {
-            if errors.count == 0 || build_runner.bcx.build_config.keep_going {
-                if let Err(e) = self.spawn_work_if_possible(build_runner, jobserver_helper, scope) {
-                    self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, e);
-                }
+            let can_spawn_before = errors.count == 0 || build_runner.bcx.build_config.keep_going;
+            if can_spawn_before {
+                self.spawn_work_if_possible(build_runner, jobserver_helper, scope, &mut errors);
             }
 
-            // If after all that we're not actually running anything then we're
-            // done!
-            if self.active.is_empty() {
+            // Recompute after `spawn_work_if_possible` in case scheduling itself
+            // recorded an error.
+            let can_spawn_more = errors.count == 0 || build_runner.bcx.build_config.keep_going;
+
+            // Only terminate when nothing is active AND either we cannot spawn
+            // more (fatal error without `--keep-going`) or nothing remains
+            // deferred in `pending_queue`.
+            if self.active.is_empty() && (!can_spawn_more || self.pending_queue.is_empty()) {
                 break;
             }
 
-            // And finally, before we block waiting for the next event, drop any
-            // excess tokens we may have accidentally acquired. Due to how our
-            // jobserver interface is architected we may acquire a token that we
-            // don't actually use, and if this happens just relinquish it back
-            // to the jobserver itself.
-            for event in self.wait_for_events() {
+            // Guard against any impossible scheduler state where no active
+            // workers, no retry timer, and no in-flight token request exist
+            // while pending jobs remain.
+            if self.active.is_empty()
+                && !self.pending_queue.is_empty()
+                && self.next_retry_at().is_none()
+                && self.tokens_requested == 0
+            {
+                self.handle_error(
+                    &mut build_runner.bcx.gctx.shell(),
+                    &mut errors,
+                    internal(
+                        "job queue has pending jobs with no active workers or admission wakeup",
+                    ),
+                );
+                break;
+            }
+
+            for event in self.wait_for_events(can_spawn_more) {
                 if let Err(event_err) = self.handle_event(build_runner, event) {
                     self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, event_err);
                 }
             }
         }
         self.progress.clear();
+        if let Some(admission) = &self.admission {
+            admission.flush_history();
+        }
 
         let mut global_stats = GlobalDiagnosticStats::new();
         drop(unused_dependencies::lint_build_results(
@@ -960,11 +1463,17 @@ impl<'gctx> DrainState<'gctx> {
             .values()
             .map(|u| self.name_for_progress(u))
             .collect::<Vec<_>>();
-        let _ = self.progress.tick_now(
-            self.finished,
-            self.total_units,
-            &format!(": {}", active_names.join(", ")),
-        );
+        let show_wait = self
+            .admission_wait_since
+            .is_some_and(|since| since.elapsed() >= WAIT_PROGRESS_DELAY);
+        let status = match (active_names.is_empty(), show_wait, self.admission_deferred) {
+            (true, true, Some(reason)) => format!(": waiting for admission ({reason})"),
+            (false, true, Some(reason)) => {
+                format!(": {} (waiting: {})", active_names.join(", "), reason.short_label())
+            }
+            _ => format!(": {}", active_names.join(", ")),
+        };
+        let _ = self.progress.tick_now(self.finished, self.total_units, &status);
     }
 
     fn name_for_progress(&self, unit: &Unit) -> String {
@@ -1004,6 +1513,8 @@ impl<'gctx> DrainState<'gctx> {
         &mut self,
         unit: &Unit,
         job: Job,
+        admission_permit: Option<AdmissionPermit>,
+        pre_acquired_lock: Option<PreAcquiredExclusive>,
         build_runner: &BuildRunner<'_, '_>,
         scope: &'s Scope<'s, '_>,
     ) {
@@ -1016,6 +1527,9 @@ impl<'gctx> DrainState<'gctx> {
 
         let messages = self.messages.clone();
         let is_fresh = job.freshness().is_fresh();
+        if !is_fresh {
+            self.active_dirty.insert(id);
+        }
         let rmeta_required = build_runner.rmeta_required(unit);
         let lock_manager = build_runner.lock_manager.clone();
         let warning_handling = build_runner.bcx.gctx.warning_handling().unwrap_or_default();
@@ -1027,6 +1541,8 @@ impl<'gctx> DrainState<'gctx> {
                 diag_dedupe,
                 rmeta_required,
                 lock_manager,
+                admission_permit,
+                pre_acquired_lock,
                 warning_handling,
             );
             state.run_to_finish(job);

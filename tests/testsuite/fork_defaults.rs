@@ -417,6 +417,8 @@ fn gc_preserves_queued_units_in_another_worktree() {
     let mut first = Build::spawn(
         fork_cargo(&p, "build -j1")
             .env("BARRIER_DIR", &barrier)
+            .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "2")
+            .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
             .build_command(),
         "first",
     );
@@ -436,6 +438,8 @@ fn gc_preserves_queued_units_in_another_worktree() {
             .env("CARGO_BUILD_GC_FREQUENCY", "always")
             .env("CARGO_BUILD_GC_MAX_UNUSED", "0 seconds")
             .env("CARGO_BUILD_GC_MAX_SIZE", "0")
+            .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "2")
+            .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
             .build_command(),
         "second",
     );
@@ -1011,6 +1015,11 @@ fn worktrees_build_at_the_same_time() {
         let mut cmd = fork_cargo(&p, "build -j1")
             .cwd(cwd)
             .env("MARKERS_DIR", &markers)
+            // This test deliberately synchronizes two concurrent build scripts
+            // on each other; ensure admission allows at least 2 slots even on
+            // 1-vCPU or low-memory CI hosts.
+            .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "2")
+            .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
             .build_command();
         cmd.stdout(std::process::Stdio::null())
             .stderr(fs::File::create(log(name)).unwrap());
@@ -1475,6 +1484,8 @@ fn parallel_env_changed_units_are_not_reused() {
         let mut cmd = fork_cargo(&p, args).cwd(cwd).build_command();
         cmd.env("APP_TAG", tag)
             .env("ENV_BARRIER", &barrier)
+            .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "2")
+            .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
             .env("CARGO_LOG", "cargo::compiler::locking=trace")
             .env("CARGO_LOCK_REUSE_TIMEOUT_MS", "30000")
             .stdout(std::process::Stdio::null())
@@ -1626,6 +1637,8 @@ fn shared_build_script_runs_exclusively_and_reuses_output() {
         let mut cmd = fork_cargo(p, &format!("build -j1 -p up2 -p {app_name}")).build_command();
         cmd.env("SCRIPT_STATE_DIR", &state_dir)
             .env("SCRIPT_MODE", "v1")
+            .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "2")
+            .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
             .env("CARGO_LOG", "cargo::compiler::locking=trace")
             .stdout(std::process::Stdio::null())
             .stderr(fs::File::create(log).unwrap());
@@ -1960,4 +1973,927 @@ fn test_execution_survives_same_unit_overwrite_via_snapshot() {
     wait_for_builds(&mut children, || {
         print_log_tails(&[("running_test", test_log.clone())]);
     });
+}
+
+#[cargo_test]
+fn admission_serializes_concurrent_cargos_under_max_jobs_one() {
+    let adm_dir = paths::root().join("shared-admission");
+    let markers = paths::root().join("serial-markers");
+    fs::create_dir_all(&markers).unwrap();
+
+    let make_pkg = |name: &str| {
+        project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                &format!(
+                    r#"
+                    [package]
+                    name = "{name}"
+                    version = "0.1.0"
+                    edition = "2015"
+                    build = "build.rs"
+                    "#
+                ),
+            )
+            .file(
+                "build.rs",
+                &format!(
+                    r#"
+                    use std::fs::OpenOptions;
+                    use std::path::PathBuf;
+                    use std::thread;
+                    use std::time::Duration;
+
+                    fn main() {{
+                        let markers = PathBuf::from(std::env::var_os("SERIAL_MARKERS").unwrap());
+                        let active = markers.join("active");
+                        // Fail immediately if two build scripts overlap under max-jobs=1.
+                        OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .open(&active)
+                            .expect("concurrent dirty execution overlapped under max-jobs=1");
+                        thread::sleep(Duration::from_millis(350));
+                        std::fs::remove_file(&active).unwrap();
+                        std::fs::write(markers.join("{name}.done"), "").unwrap();
+                    }}
+                    "#
+                ),
+            )
+            .file("src/lib.rs", "pub fn ok() {}")
+            .build()
+    };
+
+    let p1 = make_pkg("adm_one");
+    let p2 = make_pkg("adm_two");
+
+    let log = |name: &str| paths::root().join(format!("{name}.log"));
+    let spawn = |p: &Project, name: &str| {
+        let mut cmd = fork_cargo(p, "check")
+            .env("CARGO_ADMISSION_DIR", &adm_dir)
+            .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "1")
+            .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
+            .env("SERIAL_MARKERS", &markers)
+            .build_command();
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(log(name)).unwrap());
+        cmd.spawn().unwrap()
+    };
+
+    let mut children = [spawn(&p1, "adm_one"), spawn(&p2, "adm_two")];
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[("adm_one", log("adm_one")), ("adm_two", log("adm_two"))]);
+    });
+    assert!(markers.join("adm_one.done").is_file());
+    assert!(markers.join("adm_two.done").is_file());
+    assert!(adm_dir.join("admission.lock").is_file());
+    assert!(adm_dir.join("slot-000.lock").is_file());
+}
+
+#[cargo_test]
+fn admission_nested_cargo_under_max_jobs_one_and_clears_marker_for_tests() {
+    let adm_dir = paths::root().join("nested-admission");
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["outer", "inner_a", "inner_b", "inner_top"]
+            resolver = "2"
+            "#,
+        )
+        .file("inner_a/Cargo.toml", &basic_manifest("inner_a", "0.1.0"))
+        .file("inner_a/src/lib.rs", "pub fn a() -> u32 { 1 }")
+        .file("inner_b/Cargo.toml", &basic_manifest("inner_b", "0.1.0"))
+        .file("inner_b/src/lib.rs", "pub fn b() -> u32 { 2 }")
+        .file(
+            "inner_top/Cargo.toml",
+            r#"
+            [package]
+            name = "inner_top"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            inner_a = { path = "../inner_a" }
+            inner_b = { path = "../inner_b" }
+            "#,
+        )
+        .file(
+            "inner_top/src/lib.rs",
+            "pub fn sum() -> u32 { inner_a::a() + inner_b::b() }",
+        )
+        .file(
+            "outer/Cargo.toml",
+            r#"
+            [package]
+            name = "outer"
+            version = "0.1.0"
+            edition = "2021"
+            build = "build.rs"
+            "#,
+        )
+        .file(
+            "outer/build.rs",
+            r#"
+            fn main() {
+                assert_eq!(
+                    std::env::var("__CARGO_FORK_ADMISSION_NESTED").as_deref(),
+                    Ok("1"),
+                    "build.rs should receive nested admission marker"
+                );
+                let adm_dir = std::path::PathBuf::from(std::env::var_os("CARGO_ADMISSION_DIR").unwrap());
+                assert!(
+                    adm_dir.join("slot-000.lock").is_file(),
+                    "outer Cargo should hold a real admission slot before running build.rs"
+                );
+                let status = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+                    .args(["check", "-j1", "-p", "inner_top"])
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "nested cargo failed: {status}");
+            }
+            "#,
+        )
+        .file("outer/src/lib.rs", "pub fn outer_ok() -> u32 { 42 }")
+        .build();
+
+    let log = p.root().join("outer.log");
+    let mut cmd = fork_cargo(&p, "check -j1 -p outer")
+        .env("CARGO_ADMISSION_DIR", &adm_dir)
+        .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "1")
+        .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
+        .build_command();
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&log).unwrap());
+    let mut children = [cmd.spawn().unwrap()];
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[("outer", log.clone())]);
+    });
+}
+
+#[cargo_test]
+fn admission_clears_nested_marker_for_target_test_executables() {
+    let adm_dir = paths::root().join("nested-clear-admission");
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "strip_marker"
+            version = "0.1.0"
+            edition = "2021"
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+            #[test]
+            fn test_binary_does_not_inherit_nested_admission_marker() {
+                assert!(
+                    std::env::var_os("__CARGO_FORK_ADMISSION_NESTED").is_none(),
+                    "target test executable must not inherit __CARGO_FORK_ADMISSION_NESTED"
+                );
+            }
+            "#,
+        )
+        .build();
+
+    // Seed `__CARGO_FORK_ADMISSION_NESTED=1` on the outer Cargo so the target
+    // test binary genuinely proves `compilation.rs` clears it on launch.
+    fork_cargo(&p, "test -j1")
+        .env("CARGO_ADMISSION_DIR", &adm_dir)
+        .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "1")
+        .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
+        .env("__CARGO_FORK_ADMISSION_NESTED", "1")
+        .run();
+}
+
+#[cargo_test]
+fn admission_nested_cross_checkout_cycle_fails_bounded_instead_of_hanging() {
+    let adm_dir = paths::root().join("cross-checkout-adm");
+    let markers = paths::root().join("cross-checkout-markers");
+    fs::create_dir_all(&markers).unwrap();
+
+    let p_a = project()
+        .at("proj_a")
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "proj_a"
+            version = "0.1.0"
+            edition = "2015"
+            build = "build.rs"
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                let markers = std::path::PathBuf::from(std::env::var_os("CC_MARKERS").unwrap());
+                let other = std::path::PathBuf::from(std::env::var_os("OTHER_MANIFEST").unwrap());
+                let targets_dir =
+                    std::path::PathBuf::from(std::env::var_os("CARGO_TARGETS_DIR").unwrap());
+                std::fs::write(markers.join("a_in_build_rs"), "").unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                // Deterministically wait until Cargo B has created and
+                // exclusively locked `proj_b`'s checkout lock file.
+                loop {
+                    let mut b_holds_checkout_lock = false;
+                    if let Ok(entries) = std::fs::read_dir(&targets_dir) {
+                        for entry in entries.flatten() {
+                            if !entry
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with("proj_b-")
+                            {
+                                continue;
+                            }
+                            if let Ok(inner) = std::fs::read_dir(entry.path()) {
+                                for f in inner.flatten() {
+                                    if !f
+                                        .file_name()
+                                        .to_string_lossy()
+                                        .starts_with(".cargo-checkout-lock-")
+                                    {
+                                        continue;
+                                    }
+                                    if let Ok(file) = std::fs::OpenOptions::new()
+                                        .read(true)
+                                        .write(true)
+                                        .open(f.path())
+                                    {
+                                        if matches!(
+                                            file.try_lock(),
+                                            Err(std::fs::TryLockError::WouldBlock)
+                                        ) {
+                                            b_holds_checkout_lock = true;
+                                            break;
+                                        }
+                                        let _ = file.unlock();
+                                    }
+                                }
+                            }
+                            if b_holds_checkout_lock {
+                                break;
+                            }
+                        }
+                    }
+                    if b_holds_checkout_lock {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "Cargo B never acquired proj_b checkout lock"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let out = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+                    .args(["check", "--manifest-path"])
+                    .arg(&other)
+                    .env("CARGO_NESTED_CHECKOUT_LOCK_TIMEOUT_MS", "500")
+                    .output()
+                    .unwrap();
+                assert!(
+                    !out.status.success(),
+                    "expected bounded checkout-lock timeout in nested cross-checkout cycle"
+                );
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    stderr.contains("waiting for checkout lock")
+                        && stderr.contains("nested Cargo invocation"),
+                    "unexpected nested stderr:\n{stderr}"
+                );
+            }
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+
+    let p_b = project()
+        .at("proj_b")
+        .file("Cargo.toml", &basic_manifest("proj_b", "0.1.0"))
+        .file("src/lib.rs", "pub fn b() -> u32 { 2 }")
+        .build();
+
+    let log_a = paths::root().join("cc_a.log");
+    let log_b = paths::root().join("cc_b.log");
+    let mut child_a = fork_cargo(&p_a, "check -j1")
+        .env("CARGO_ADMISSION_DIR", &adm_dir)
+        .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "1")
+        .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
+        .env("CC_MARKERS", &markers)
+        .env("CARGO_TARGETS_DIR", paths::cargo_home().join("targets"))
+        .env("OTHER_MANIFEST", p_b.root().join("Cargo.toml"))
+        .build_command()
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&log_a).unwrap())
+        .spawn()
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !markers.join("a_in_build_rs").is_file() {
+        assert!(std::time::Instant::now() < deadline, "proj_a build.rs never started");
+        assert!(child_a.try_wait().unwrap().is_none(), "proj_a exited early");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // Launch Cargo B while Cargo A holds the sole admission slot: B locks
+    // checkout B and defers on admission, then A's nested Cargo targeting
+    // checkout B hits the bounded 500ms timeout and exits cleanly, letting
+    // both A and B finish with zero hang.
+    let child_b = fork_cargo(&p_b, "check -j1")
+        .env("CARGO_ADMISSION_DIR", &adm_dir)
+        .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "1")
+        .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
+        .build_command()
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&log_b).unwrap())
+        .spawn()
+        .unwrap();
+    fs::write(markers.join("b_launched"), "").unwrap();
+
+    let mut children = [child_a, child_b];
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[("cc_a", log_a.clone()), ("cc_b", log_b.clone())]);
+    });
+}
+
+#[cargo_test]
+fn admission_nested_build_artifact_lock_fails_bounded_instead_of_hanging() {
+    let adm_dir = paths::root().join("nested-build-lock-adm");
+    let p = project()
+        .at("nested_build_lock_ws")
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["outer", "inner"]
+            resolver = "2"
+            "#,
+        )
+        .file(
+            "inner/Cargo.toml",
+            r#"
+            [package]
+            name = "inner"
+            version = "0.1.0"
+            edition = "2021"
+            "#,
+        )
+        .file("inner/src/lib.rs", "pub fn inner_val() -> u32 { 7 }")
+        .file(
+            "outer/Cargo.toml",
+            r#"
+            [package]
+            name = "outer"
+            version = "0.1.0"
+            edition = "2021"
+            build = "build.rs"
+            "#,
+        )
+        .file(
+            "outer/build.rs",
+            r#"
+            fn main() {
+                // Outer `cargo build` holds `./target/debug/.cargo-artifact-lock`
+                // exclusively; invoking nested `cargo build` for the same profile
+                // must time out bounded instead of deadlocking forever.
+                let out = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+                    .args(["build", "-j1", "-p", "inner"])
+                    .env("CARGO_NESTED_LOCK_TIMEOUT_MS", "300")
+                    .output()
+                    .unwrap();
+                assert!(
+                    !out.status.success(),
+                    "expected nested cargo build to fail bounded on artifact directory lock"
+                );
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    stderr.contains("waiting for artifact directory lock")
+                        && stderr.contains("nested Cargo invocation"),
+                    "unexpected nested build stderr:\n{stderr}"
+                );
+            }
+            "#,
+        )
+        .file("outer/src/lib.rs", "pub fn outer_val() -> u32 { 42 }")
+        .build();
+
+    let log = paths::root().join("nested_build_lock.log");
+    let mut cmd = fork_cargo(&p, "build -j1 -p outer")
+        .env("CARGO_ADMISSION_DIR", &adm_dir)
+        .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "1")
+        .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
+        .build_command();
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&log).unwrap());
+    let mut children = [cmd.spawn().unwrap()];
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[("nested_build_lock", log.clone())]);
+    });
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn admission_recovers_slot_after_sigkill() {
+    let adm_dir = paths::root().join("sigkill-admission");
+    let markers = paths::root().join("sigkill-markers");
+    fs::create_dir_all(&markers).unwrap();
+
+    let p_victim = project()
+        .at("victim")
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "victim"
+            version = "0.1.0"
+            edition = "2015"
+            build = "build.rs"
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                let markers = std::path::PathBuf::from(std::env::var_os("KILL_MARKERS").unwrap());
+                std::fs::write(markers.join("started"), "").unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !markers.join("stop").is_file() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+
+    let p_next = project()
+        .at("survivor")
+        .file("Cargo.toml", &basic_manifest("survivor", "0.1.0"))
+        .file("src/lib.rs", "pub fn alive() -> u32 { 7 }")
+        .build();
+
+    let mut victim = fork_cargo(&p_victim, "check")
+        .env("CARGO_ADMISSION_DIR", &adm_dir)
+        .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "1")
+        .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
+        .env("KILL_MARKERS", &markers)
+        .build_command()
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !markers.join("started").is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "victim build script never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    // Hard-kill the parent Cargo process while its child build.rs stays alive.
+    victim.kill().unwrap();
+    let _ = victim.wait();
+
+    // Another Cargo sharing the same admission domain under max-jobs=1 must
+    // recover slot 0 PROMPTLY (well below the 60s orphan build.rs lifetime),
+    // proving the child did NOT inherit the slot lock FD.
+    let start = std::time::Instant::now();
+    let survivor_log = paths::root().join("survivor.log");
+    let mut survivor = fork_cargo(&p_next, "check")
+        .env("CARGO_ADMISSION_DIR", &adm_dir)
+        .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "1")
+        .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
+        .build_command()
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&survivor_log).unwrap())
+        .spawn()
+        .unwrap();
+
+    let survivor_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        if let Some(st) = survivor.try_wait().unwrap() {
+            break st;
+        }
+        if std::time::Instant::now() >= survivor_deadline {
+            let _ = fs::write(markers.join("stop"), "");
+            let _ = survivor.kill();
+            let _ = survivor.wait();
+            print_log_tails(&[("survivor", survivor_log)]);
+            panic!(
+                "survivor did not recover slot 0 within 20s after SIGKILL (elapsed {:?})",
+                start.elapsed()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let _ = fs::write(markers.join("stop"), "");
+    assert!(status.success(), "survivor failed: {status}");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(20),
+        "survivor waited too long: {:?}",
+        start.elapsed()
+    );
+}
+
+#[cargo_test]
+fn admission_isolated_and_disabled_create_no_files() {
+    let adm_iso = paths::root().join("adm-isolated");
+    let adm_iso_bad = paths::root().join("adm-isolated-bad");
+    let adm_off = paths::root().join("adm-disabled");
+    let p = project()
+        .file(
+            ".cargo/config.toml",
+            r#"
+            [build.admission]
+            enabled = true
+            max-jobs = 1
+            "#,
+        )
+        .file("Cargo.toml", &basic_manifest("iso_pkg", "0.1.0"))
+        .file("src/lib.rs", "pub fn x() {}")
+        .build();
+
+    // CARGO_FORK_ISOLATED=1 must take precedence even over explicit config and
+    // leave zero admission files on disk.
+    fork_cargo(&p, "check")
+        .env("CARGO_FORK_ISOLATED", "1")
+        .env("CARGO_ADMISSION_DIR", &adm_iso)
+        .run();
+    assert!(
+        !adm_iso.exists(),
+        "isolated mode must not create admission dir"
+    );
+
+    // CARGO_FORK_ISOLATED=1 must even ignore type-invalid `[build.admission]`
+    // values because admission config is lazily deserialized after the gate.
+    let p_bad = project()
+        .at("iso_bad")
+        .file(
+            ".cargo/config.toml",
+            r#"
+            [build.admission]
+            max-jobs = true
+            max-memory-percent = "not-an-int"
+            "#,
+        )
+        .file("Cargo.toml", &basic_manifest("iso_bad", "0.1.0"))
+        .file("src/lib.rs", "pub fn y() {}")
+        .build();
+    fork_cargo(&p_bad, "check")
+        .env("CARGO_FORK_ISOLATED", "1")
+        .env("CARGO_ADMISSION_DIR", &adm_iso_bad)
+        .run();
+    assert!(
+        !adm_iso_bad.exists(),
+        "isolated mode must not create admission dir"
+    );
+
+    // Explicit `enabled = false` via env override must likewise create nothing.
+    fork_cargo(&p, "check")
+        .env("CARGO_BUILD_ADMISSION_ENABLED", "false")
+        .env("CARGO_ADMISSION_DIR", &adm_off)
+        .run();
+    assert!(
+        !adm_off.exists(),
+        "disabled admission must not create admission dir"
+    );
+}
+
+#[cargo_test]
+fn admission_keep_going_and_fatal_error_drain_cleanly() {
+    let adm_dir = paths::root().join("err-admission");
+
+    // 1. Without `--keep-going`, fails cleanly under max-jobs=1 without hanging.
+    let p_fatal = project()
+        .at("fatal_ws")
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["good", "bad"]
+            resolver = "2"
+            "#,
+        )
+        .file("good/Cargo.toml", &basic_manifest("good", "0.1.0"))
+        .file("good/src/lib.rs", "pub fn ok() -> u32 { 1 }")
+        .file("bad/Cargo.toml", &basic_manifest("bad", "0.1.0"))
+        .file("bad/src/lib.rs", "pub fn broken() -> u32 { \"nope\" }")
+        .build();
+
+    fork_cargo(&p_fatal, "check --workspace")
+        .env("CARGO_ADMISSION_DIR", &adm_dir)
+        .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "1")
+        .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
+        .with_status(101)
+        .with_stderr_data("...\n[..]could not compile `bad`[..]\n...")
+        .run();
+
+    // 2. Clean workspace with `--keep-going`: `good` genuinely runs and writes
+    //    its marker even though `bad` fails under max-jobs=1.
+    let good_marker = paths::root().join("keep-going-good.done");
+    let p_kg = project()
+        .at("keep_going_ws")
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["good_kg", "bad_kg"]
+            resolver = "2"
+            "#,
+        )
+        .file(
+            "good_kg/Cargo.toml",
+            r#"
+            [package]
+            name = "good_kg"
+            version = "0.1.0"
+            edition = "2021"
+            build = "build.rs"
+            "#,
+        )
+        .file(
+            "good_kg/build.rs",
+            r#"
+            fn main() {
+                let marker = std::env::var_os("GOOD_MARKER").unwrap();
+                std::fs::write(marker, "ok").unwrap();
+            }
+            "#,
+        )
+        .file("good_kg/src/lib.rs", "pub fn ok() -> u32 { 1 }")
+        .file("bad_kg/Cargo.toml", &basic_manifest("bad_kg", "0.1.0"))
+        .file("bad_kg/src/lib.rs", "pub fn broken() -> u32 { \"nope\" }")
+        .build();
+
+    fork_cargo(&p_kg, "check --workspace --keep-going")
+        .env("CARGO_ADMISSION_DIR", &adm_dir)
+        .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "1")
+        .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
+        .env("GOOD_MARKER", &good_marker)
+        .with_status(101)
+        .with_stderr_data("...\n[..]could not compile `bad_kg`[..]\n...")
+        .run();
+    assert!(
+        good_marker.is_file(),
+        "expected `--keep-going` to build `good_kg` despite `bad_kg` failing"
+    );
+}
+
+#[cargo_test]
+fn admission_unit_lock_timeout_continues_with_keep_going() {
+    let adm_dir = paths::root().join("unit-timeout-admission");
+    let a_saw_timeout = paths::root().join("unit-timeout-a-saw.done");
+    let good_b_marker = paths::root().join("unit-timeout-good-b.done");
+    let stderr_log = paths::root().join("unit-timeout-stderr.log");
+    let p = project()
+        .at("unit_timeout_ws")
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["stalled_unit", "good_a", "good_b"]
+            resolver = "2"
+            "#,
+        )
+        .file(
+            "stalled_unit/Cargo.toml",
+            &basic_manifest("stalled_unit", "0.1.0"),
+        )
+        .file("stalled_unit/src/lib.rs", "pub fn s() -> u32 { 1 }")
+        .file(
+            "good_a/Cargo.toml",
+            r#"
+            [package]
+            name = "good_a"
+            version = "0.1.0"
+            edition = "2021"
+            build = "build.rs"
+            "#,
+        )
+        .file(
+            "good_a/build.rs",
+            r#"
+            fn main() {
+                // Deterministically wait until `stalled_unit` has already hit
+                // its scheduler-side unit-lock timeout and Cargo emitted the
+                // error to stderr. Because `good_b` lists `good_a` under
+                // `[build-dependencies]`, `good_b/build.rs` cannot start until
+                // AFTER `good_a` finishes — proving `--keep-going` keeps
+                // scheduling subsequent units after the timeout error.
+                let log_path = std::path::PathBuf::from(std::env::var_os("CARGO_STDERR_LOG").unwrap());
+                let saw_marker = std::path::PathBuf::from(std::env::var_os("A_SAW_TIMEOUT").unwrap());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    if let Ok(log) = std::fs::read_to_string(&log_path) {
+                        if log.contains("timed out after") && log.contains("waiting for exclusive lock") {
+                            std::fs::write(&saw_marker, "seen").unwrap();
+                            break;
+                        }
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "stalled_unit never timed out in stderr log"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            "#,
+        )
+        .file("good_a/src/lib.rs", "pub fn a() -> u32 { 1 }")
+        .file(
+            "good_b/Cargo.toml",
+            r#"
+            [package]
+            name = "good_b"
+            version = "0.1.0"
+            edition = "2021"
+            build = "build.rs"
+            [build-dependencies]
+            good_a = { path = "../good_a" }
+            "#,
+        )
+        .file(
+            "good_b/build.rs",
+            r#"
+            fn main() {
+                let _ = good_a::a();
+                let marker = std::env::var_os("GOOD_B_MARKER").unwrap();
+                std::fs::write(marker, "done").unwrap();
+            }
+            "#,
+        )
+        .file("good_b/src/lib.rs", "pub fn b() -> u32 { 2 }")
+        .build();
+
+    // Seed `stalled_unit`'s unit directory so we can hold an external shared
+    // lock on its `.lock` file and delete its fingerprint to make it Dirty +
+    // NotReady. Scan all subdirectories under `targets/` so the lookup does
+    // not assume a specific `workspace_name` prefix inside a Git repo.
+    fork_cargo(&p, "check -j2 -p stalled_unit")
+        .env("CARGO_ADMISSION_DIR", &adm_dir)
+        .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "2")
+        .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
+        .run();
+
+    let targets_dir = paths::cargo_home().join("targets");
+    let mut stalled_unit_dirs = Vec::new();
+    for entry in fs::read_dir(&targets_dir).unwrap().flatten() {
+        let pkg_dir = entry.path().join("debug/build/stalled_unit");
+        if let Ok(units) = fs::read_dir(&pkg_dir) {
+            for u in units.flatten() {
+                if u.path().join(".lock").is_file() {
+                    stalled_unit_dirs.push(u.path());
+                }
+            }
+        }
+    }
+    assert_eq!(
+        stalled_unit_dirs.len(),
+        1,
+        "expected exactly one unit dir with .lock for stalled_unit under {}: {stalled_unit_dirs:?}",
+        targets_dir.display()
+    );
+    let stalled_unit_dir = stalled_unit_dirs.pop().unwrap();
+    let fp_dir = stalled_unit_dir.join("fingerprint");
+    if fp_dir.is_dir() {
+        fs::remove_dir_all(&fp_dir).unwrap();
+    }
+
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .open(stalled_unit_dir.join(".lock"))
+        .unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test holds external shared lock to trigger scheduler unit-lock timeout"
+    )]
+    lock_file.lock_shared().unwrap();
+
+    // Under `--keep-going`, `good_a/build.rs` waits until `stalled_unit` hits
+    // the 150ms scheduler-side unit-lock timeout in `stderr_log`, then exits so
+    // `good_a` finishes and `DrainState` continues scheduling `good_b` (which
+    // build-depends on `good_a`) to write `good_b_marker`.
+    let mut cmd = fork_cargo(&p, "check -j2 --workspace --keep-going")
+        .env("CARGO_ADMISSION_DIR", &adm_dir)
+        .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "2")
+        .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
+        .env("CARGO_LOCK_REUSE_TIMEOUT_MS", "150")
+        .env("CARGO_LOCK_WAIT_TIMEOUT_MS", "5000")
+        .env("CARGO_STDERR_LOG", &stderr_log)
+        .env("A_SAW_TIMEOUT", &a_saw_timeout)
+        .env("GOOD_B_MARKER", &good_b_marker)
+        .build_command();
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&stderr_log).unwrap());
+    let status = cmd.status().unwrap();
+
+    drop(lock_file);
+    let stderr = fs::read_to_string(&stderr_log).unwrap_or_default();
+    assert_eq!(
+        status.code(),
+        Some(101),
+        "expected exit 101 from stalled_unit timeout, got {status:?}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("timed out after") && stderr.contains("waiting for exclusive lock"),
+        "expected scheduler unit-lock timeout diagnostic in stderr:\n{stderr}"
+    );
+    assert!(
+        a_saw_timeout.is_file(),
+        "expected good_a/build.rs to observe stalled_unit timeout before finishing:\n{stderr}"
+    );
+    assert!(
+        good_b_marker.is_file(),
+        "expected `--keep-going` to schedule and run good_b/build.rs AFTER stalled_unit timeout:\n{stderr}"
+    );
+}
+
+#[cargo_test]
+fn admission_memory_global_idle_progress_history_and_timings_isolation() {
+    let adm_dir = paths::root().join("mem-admission");
+    let p = project()
+        .file(
+            ".cargo/config.toml",
+            r#"
+            [build.admission]
+            enabled = true
+            max-jobs = 2
+            min-free-memory = "999999 GiB"
+            max-memory-percent = 80
+            default-unit-memory = "512 MiB"
+
+            [build.admission.package.mem_pkg]
+            memory = "1 GiB"
+            "#,
+        )
+        .file("Cargo.toml", &basic_manifest("mem_pkg", "0.1.0"))
+        .file("src/lib.rs", "pub fn m() -> u32 { 1 }")
+        .build();
+
+    // Even with an impossibly high min-free-memory floor, Global Idle Forward
+    // Progress guarantees a single build completes instead of livelocking, and
+    // records peak RSS history into `unit-memory.tsv`.
+    fork_cargo(&p, "build --timings")
+        .env("CARGO_ADMISSION_DIR", &adm_dir)
+        .run();
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let hist_path = adm_dir.join("unit-memory.tsv");
+        assert!(
+            hist_path.is_file(),
+            "expected unit-memory.tsv at {}",
+            hist_path.display()
+        );
+        let hist = fs::read_to_string(&hist_path).unwrap();
+        assert!(hist.contains("mem_pkg\tlib\tmem_pkg\tbuild\tdev\t"), "{hist}");
+    }
+
+    // `--timings` without `-Zmem-stats` must not leak peak memory into the
+    // rendered timings HTML report.
+    let timing_html = p.read_file("target/cargo-timings/cargo-timing.html");
+    assert!(
+        !timing_html.contains("Peak memory (RSS)"),
+        "admission RSS learning must not alter --timings output without -Zmem-stats"
+    );
+}
+
+#[cargo_test]
+fn admission_invalid_config_is_rejected() {
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("bad_cfg", "0.1.0"))
+        .file("src/lib.rs", "")
+        .build();
+
+    for (key, val, expected) in [
+        ("CARGO_BUILD_ADMISSION_MAX_JOBS", "0", "build.admission.max-jobs"),
+        ("CARGO_BUILD_ADMISSION_MAX_JOBS", "999", "build.admission.max-jobs"),
+        (
+            "CARGO_BUILD_ADMISSION_MAX_MEMORY_PERCENT",
+            "0",
+            "build.admission.max-memory-percent",
+        ),
+        (
+            "CARGO_BUILD_ADMISSION_MAX_MEMORY_PERCENT",
+            "101",
+            "build.admission.max-memory-percent",
+        ),
+        (
+            "CARGO_BUILD_ADMISSION_DEFAULT_UNIT_MEMORY",
+            "0",
+            "build.admission.default-unit-memory",
+        ),
+    ] {
+        fork_cargo(&p, "check")
+            .env(key, val)
+            .with_status(101)
+            .with_stderr_data(format!("...\n[..]invalid `{expected}`[..]\n..."))
+            .run();
+    }
 }

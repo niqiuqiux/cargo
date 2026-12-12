@@ -4,6 +4,7 @@ use cargo_util::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::compiler::admission::AdmissionController;
 use crate::compiler::compilation::{self, UnitOutput};
 use crate::compiler::locking::LockManager;
 use crate::compiler::{self, Unit, UserIntent, artifact};
@@ -96,6 +97,9 @@ pub struct BuildRunner<'a, 'gctx> {
     /// Manages locks for build units when fine grain locking is enabled.
     pub lock_manager: Arc<LockManager>,
 
+    /// Cross-process global concurrency and memory admission controller.
+    pub admission: Option<Arc<AdmissionController>>,
+
     /// Path packages whose units are keyed by their files' content, so all
     /// checkouts of a repository share them.
     pub shared_units: Option<super::shared_units::SharedUnits>,
@@ -132,6 +136,8 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             }
         };
 
+        let admission = AdmissionController::try_new(bcx.gctx)?;
+
         Ok(Self {
             bcx,
             compilation: Compilation::new(bcx)?,
@@ -151,11 +157,23 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             failed_scrape_units: Arc::new(Mutex::new(HashSet::default())),
             unused_dep_state: UnusedDepState::new(bcx),
             lock_manager: Arc::new(LockManager::new()),
+            admission,
             shared_units: None,
             env_snapshot: Arc::new(bcx.gctx.env_snapshot()),
             _checkout_lock: None,
             _project_lock: None,
         })
+    }
+
+    /// Whether to capture peak RSS (`wait4` / `GetProcessMemoryInfo`) for build
+    /// unit processes, either for explicit `-Zmem-stats` reporting or for
+    /// cross-process admission memory learning.
+    pub fn capture_rusage(&self) -> bool {
+        self.bcx.capture_rusage()
+            || self
+                .admission
+                .as_ref()
+                .is_some_and(|admission| admission.records_memory())
     }
 
     /// Takes the checkout lock before the package cache lock and every

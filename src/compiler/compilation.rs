@@ -71,6 +71,30 @@ pub struct UnitOutput {
     pub env: HashMap<String, OsString>,
 }
 
+/// Owned runtime test snapshot directory holding an exclusive `snapshot.lock`
+/// file created in staging before being atomically renamed into `tmp/`.
+pub(crate) struct TestSnapshotDir {
+    lock: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl TestSnapshotDir {
+    pub(crate) fn new(path: PathBuf, lock: std::fs::File) -> Self {
+        Self {
+            lock: Some(lock),
+            path,
+        }
+    }
+}
+
+impl Drop for TestSnapshotDir {
+    fn drop(&mut self) {
+        // Release the lock handle before removing the directory (required on Windows).
+        self.lock.take();
+        let _ = cargo_util::paths::remove_dir_all(&self.path);
+    }
+}
+
 /// A structure returning the result of a compilation.
 pub struct Compilation<'gctx> {
     /// An array of all tests created during this compilation.
@@ -147,6 +171,28 @@ pub struct Compilation<'gctx> {
 
     /// The total number of lint warnings emitted by the compilation.
     pub lint_warning_count: usize,
+
+    /// Shared per-unit GC locks held for test/doctest units and their runtime
+    /// dependencies while `cargo test` runs, protecting them from concurrent
+    /// `collect_superseded` or periodic GC without blocking compilations.
+    pub(crate) _test_gc_locks: Vec<crate::util::FileLock>,
+    /// Shared project-level lock transferred from `BuildRunner` while tests run
+    /// so cross-project whole-directory GC (`remove_project` / `strip_idle_project`)
+    /// cannot rename or strip the build-dir mid-test.
+    pub(crate) _project_lock: Option<crate::util::FileLock>,
+    /// Immutable per-invocation directory holding hardlinked (or copied) test
+    /// binaries and runtime dynamic libraries so concurrent same-unit rebuilds
+    /// cannot overwrite queued tests or their shared libraries.
+    pub(crate) _test_snapshot_dir: Option<TestSnapshotDir>,
+    /// Map from original test binary path to its immutable snapshot path.
+    pub(crate) test_snapshots: HashMap<PathBuf, PathBuf>,
+    /// Frozen per-`CompileKind` runtime dynamic library directories
+    /// (`<snapshot>/libs/<kind>/<idx>`) prepended to dynamic library search
+    /// paths for tests and doctests in their original precedence order.
+    pub(crate) test_snapshot_lib_dirs: HashMap<CompileKind, Vec<PathBuf>>,
+    /// Map from original `native_dirs` `-L` argument entries to their frozen
+    /// snapshot counterparts for `rustdoc --test` linking.
+    pub(crate) test_snapshot_native_dirs: HashMap<PathBuf, PathBuf>,
 }
 
 impl<'gctx> Compilation<'gctx> {
@@ -217,7 +263,27 @@ impl<'gctx> Compilation<'gctx> {
             linkers,
             lint_warning_count: 0,
             checkout_lock: None,
+            _test_gc_locks: Vec::new(),
+            _project_lock: None,
+            _test_snapshot_dir: None,
+            test_snapshots: HashMap::default(),
+            test_snapshot_lib_dirs: HashMap::default(),
+            test_snapshot_native_dirs: HashMap::default(),
         })
+    }
+
+    /// Returns the immutable snapshot executable path for `orig` when runtime
+    /// test snapshotting is active, or `orig` otherwise.
+    pub fn test_exec_path<'a>(&'a self, orig: &'a Path) -> &'a Path {
+        self.test_snapshots.get(orig).map_or(orig, PathBuf::as_path)
+    }
+
+    /// Returns the frozen snapshot `-L` argument for a `native_dirs` entry
+    /// during `rustdoc --test`, or `orig` if not snapshotted.
+    pub fn doctest_native_dir<'a>(&'a self, orig: &'a Path) -> &'a Path {
+        self.test_snapshot_native_dirs
+            .get(orig)
+            .map_or(orig, PathBuf::as_path)
     }
 
     /// Returns a [`ProcessBuilder`] for running `rustc`.
@@ -382,6 +448,9 @@ impl<'gctx> Compilation<'gctx> {
         let mut search_path = Vec::new();
         if tool_kind.is_rustc_tool() {
             if matches!(tool_kind, ToolKind::Rustdoc) {
+                if let Some(dirs) = self.test_snapshot_lib_dirs.get(&CompileKind::Host) {
+                    search_path.extend(dirs.iter().cloned());
+                }
                 // HACK: `rustdoc --test` not only compiles but executes doctests.
                 // Ideally only execution phase should have search paths appended,
                 // so the executions can find native libs just like other tests.
@@ -397,6 +466,9 @@ impl<'gctx> Compilation<'gctx> {
                 search_path.extend(paths.clone());
             }
         } else {
+            if let Some(dirs) = self.test_snapshot_lib_dirs.get(&kind) {
+                search_path.extend(dirs.iter().cloned());
+            }
             if let Some(path) = self.root_output.get(&kind) {
                 search_path.extend(super::filter_dynamic_search_path(
                     self.native_dirs.iter(),

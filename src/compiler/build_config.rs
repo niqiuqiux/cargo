@@ -50,6 +50,9 @@ pub struct BuildConfig {
     pub sbom: bool,
     /// Build compile time dependencies only, e.g., build scripts and proc macros
     pub compile_time_deps_only: bool,
+    /// Create immutable runtime snapshots for test binaries and dylibs when
+    /// `cargo test`/`cargo bench` will actually execute them (false for `--no-run`).
+    pub snapshot_test_outputs: bool,
 }
 
 fn default_parallelism() -> CargoResult<u32> {
@@ -130,6 +133,7 @@ impl BuildConfig {
             timing_report: false,
             sbom,
             compile_time_deps_only: false,
+            snapshot_test_outputs: false,
         })
     }
 

@@ -2,13 +2,13 @@
 
 use crate::util::flock;
 use crate::{
-    CargoResult,
+    CargoResult, GlobalContext,
     compiler::{BuildRunner, Unit},
     util::{FileLock, Filesystem},
 };
 
 use anyhow::bail;
-use cargo_util::collections::HashMap;
+use cargo_util::collections::{HashMap, HashSet};
 use std::{
     collections::hash_map::Entry,
     ffi::{OsStr, OsString},
@@ -16,12 +16,56 @@ use std::{
     fs::TryLockError,
     path::{Path, PathBuf},
     sync::{Mutex, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tracing::instrument;
 
 pub(super) const GC_LOCK_FILE: &str = ".cargo-gc-lock";
 const UNIT_GC_LOCK_SUFFIX: &str = ".gc-lock";
+const DEFAULT_LOCK_REUSE_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Result of checking whether a shared unit was already built by another Cargo
+/// while this build waited for its lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReuseStatus {
+    /// Output on disk matches our exact inputs; safe to reuse under a shared lock.
+    Reusable,
+    /// Unit is still being built or its fingerprint/marker is not yet complete.
+    NotReady,
+    /// Unit on disk is definitively incompatible with this build (e.g. bound to
+    /// another checkout, unverified, env mismatch, external dep-info file, or
+    /// mismatched fingerprint hash).
+    NotReusable(&'static str),
+}
+
+/// Concrete lock/execution decision produced once by [`LockManager::lock_or_reuse`]
+/// and shared with the compile job body so a job holding only a shared lock can
+/// never accidentally enter the compile/write path on a second check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitAccess {
+    Pending,
+    SharedReuse,
+    ExclusiveBuild,
+}
+
+#[expect(clippy::disallowed_methods, reason = "fork-only lock wait knob")]
+fn lock_reuse_timeout() -> Duration {
+    std::env::var("CARGO_LOCK_REUSE_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_LOCK_REUSE_TIMEOUT)
+}
+
+#[expect(clippy::disallowed_methods, reason = "fork-only lock wait knob")]
+fn lock_wait_timeout(reuse_timeout: Duration) -> Duration {
+    std::env::var("CARGO_LOCK_WAIT_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| DEFAULT_LOCK_WAIT_TIMEOUT.max(reuse_timeout))
+}
 
 /// Name of the sibling GC lock file for a unit directory `<hash>` inside
 /// `build/<pkg>/`. Keeping the lock per-unit (outside the removable unit
@@ -47,6 +91,22 @@ pub(super) fn is_gc_lock_file(name: &OsStr) -> bool {
             .is_some_and(|s| s.starts_with('.') && s.ends_with(UNIT_GC_LOCK_SUFFIX))
 }
 
+/// RAII guard for a raw locked `fs::File` inside [`LockManager::lock_or_reuse`],
+/// ensuring an acquired exclusive lock is immediately unlocked if `check_reuse`
+/// panics or `downgrade_to_shared` fails before ownership transfers to the job.
+struct FileUnlockGuard<'a> {
+    file: &'a std::fs::File,
+    active: bool,
+}
+
+impl Drop for FileUnlockGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = flock::unlock(self.file);
+        }
+    }
+}
+
 /// A struct to store the lock handles for build units during compilation.
 pub struct LockManager {
     locks: RwLock<HashMap<LockKey, FileLock>>,
@@ -61,9 +121,84 @@ impl LockManager {
         }
     }
 
+    /// Pre-acquires shared locks on every unit in `bcx.unit_graph` in a
+    /// deterministic sorted order before `build_map` and `fingerprint::calculate`
+    /// read any disk state, eliminating Fresh-path TOCTOU between recursive
+    /// dependency fingerprinting and locking. Respects `CARGO_LOCK_WAIT_TIMEOUT_MS`.
+    pub fn lock_all_shared(&self, build_runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
+        let wait_timeout = lock_wait_timeout(lock_reuse_timeout());
+        let deadline = Instant::now() + wait_timeout;
+        let mut units: Vec<(&Unit, LockKey)> = build_runner
+            .bcx
+            .unit_graph
+            .keys()
+            .map(|u| (u, LockKey::from_unit(build_runner, u)))
+            .collect();
+        units.sort_by(|(_, a), (_, b)| a.0.cmp(&b.0));
+        for (unit, _) in units {
+            if let Err(e) = self.lock_shared_with_deadline(build_runner, unit, deadline) {
+                self.locks.write().unwrap().clear();
+                self.gc_locks.lock().unwrap().clear();
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn lock_shared_with_deadline(
+        &self,
+        build_runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+        deadline: Instant,
+    ) -> CargoResult<LockKey> {
+        let key = LockKey::from_unit(build_runner, unit);
+        tracing::Span::current().record("key", key.0.to_str());
+
+        if self.locks.read().unwrap().contains_key(&key) {
+            return Ok(key);
+        }
+
+        if !crate::workspace::features::is_fork_defaults_disabled() {
+            let unit_dir = key.0.parent().unwrap();
+            let pkg_dir = unit_dir.parent().unwrap().to_path_buf();
+            if let Some(gc_lock_path) = unit_gc_lock_path(&pkg_dir, unit_dir) {
+                let lock_name = unit_gc_lock_name(unit_dir.file_name().unwrap());
+                let mut gc_locks = self.gc_locks.lock().unwrap();
+                if let Entry::Vacant(entry) = gc_locks.entry(gc_lock_path) {
+                    let fs = Filesystem::new(pkg_dir);
+                    let lock = try_open_current_lock_with_deadline(&fs, &lock_name, deadline)?;
+                    entry.insert(lock);
+                }
+            }
+        }
+
+        let fs = Filesystem::new(key.0.clone());
+        let mut backoff = Duration::from_millis(10);
+        let lock = loop {
+            if let Some(lock) = fs.try_open_ro_shared_create(&key.0)? {
+                break lock;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                bail!(
+                    "timed out waiting for shared lock on `{key}` during build preparation; \
+                     retry with `CARGO_SHARE_WORKSPACE_UNITS=0` or `CARGO_FORK_ISOLATED=1`"
+                );
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(backoff.min(remaining));
+            backoff = (backoff * 2).min(Duration::from_secs(1));
+        };
+        self.locks.write().unwrap().insert(key.clone(), lock);
+        Ok(key)
+    }
+
     /// Takes a shared lock on a given [`Unit`]
     /// This prevents other Cargo instances from compiling (writing) to
     /// this build unit.
+    ///
+    /// If this `LockManager` already holds the shared lock (e.g. via
+    /// [`Self::lock_all_shared`]), returns the existing [`LockKey`] immediately.
     ///
     /// This function returns a [`LockKey`] which can be used to
     /// upgrade/unlock the lock.
@@ -75,6 +210,10 @@ impl LockManager {
     ) -> CargoResult<LockKey> {
         let key = LockKey::from_unit(build_runner, unit);
         tracing::Span::current().record("key", key.0.to_str());
+
+        if self.locks.read().unwrap().contains_key(&key) {
+            return Ok(key);
+        }
 
         if !crate::workspace::features::is_fork_defaults_disabled() {
             // Dirty units release their write lock while queued. Keep GC away
@@ -134,6 +273,42 @@ impl LockManager {
         self.gc_locks.lock().unwrap().clear();
     }
 
+    /// Retains (or re-acquires while unit shared locks are still held) shared
+    /// per-unit GC locks for the given unit directories so `Compilation` can
+    /// protect queued test binaries against concurrent `collect_superseded` or
+    /// periodic GC until `cargo test` finishes executing them.
+    pub fn retain_unit_gc_locks(
+        &self,
+        gctx: &GlobalContext,
+        unit_dirs: impl IntoIterator<Item = PathBuf>,
+    ) -> CargoResult<Vec<FileLock>> {
+        let mut retained = Vec::new();
+        let mut seen = HashSet::default();
+        let mut gc_locks = self.gc_locks.lock().unwrap();
+        for unit_dir in unit_dirs {
+            let Some(pkg_dir) = unit_dir.parent() else {
+                continue;
+            };
+            let Some(gc_lock_path) = unit_gc_lock_path(pkg_dir, &unit_dir) else {
+                continue;
+            };
+            if !seen.insert(gc_lock_path.clone()) {
+                continue;
+            }
+            if let Some(lock) = gc_locks.remove(&gc_lock_path) {
+                retained.push(lock);
+            } else if let Some(unit_name) = unit_dir.file_name() {
+                let lock_name = unit_gc_lock_name(unit_name);
+                let fs = Filesystem::new(pkg_dir.to_path_buf());
+                let lock = open_current_lock(|| {
+                    fs.open_ro_shared_create(&lock_name, gctx, "test unit build directory")
+                })?;
+                retained.push(lock);
+            }
+        }
+        Ok(retained)
+    }
+
     #[instrument(skip(self))]
     pub fn lock(&self, key: &LockKey) -> CargoResult<()> {
         let locks = self.locks.read().unwrap();
@@ -148,11 +323,12 @@ impl LockManager {
     }
 
     /// Takes an exclusive lock on `key` to build its unit, unless another
-    /// Cargo builds it first.
+    /// Cargo builds it first with compatible inputs.
     ///
-    /// Returns `true` when this Cargo holds the exclusive lock and must build
-    /// the unit, `false` when it holds a shared lock on a unit that
-    /// `built_elsewhere` reports as already built.
+    /// Returns [`UnitAccess::ExclusiveBuild`] when this Cargo holds the
+    /// exclusive lock and must build the unit, or [`UnitAccess::SharedReuse`]
+    /// when it holds a shared lock on a unit that `check_reuse` verified as
+    /// already built with matching inputs.
     ///
     /// Every Cargo holds shared locks on the units it built or found fresh
     /// until it exits. Blocking on an exclusive lock while holding those
@@ -160,38 +336,135 @@ impl LockManager {
     /// So this never blocks on an exclusive lock: when one is not available
     /// right away it waits for a shared lock instead, which only waits for a
     /// Cargo that is building the unit right now, and that never waits on
-    /// another lock. Once the unit is built elsewhere it is reused. If it is
-    /// still not built (only readers hold it), this retries with a backoff.
-    #[instrument(skip(self, built_elsewhere))]
+    /// another lock. Once the unit is built elsewhere with matching inputs it
+    /// is reused. If the unit is incompatible (`NotReusable`), waiting is
+    /// bounded so incompatible concurrent builds fail cleanly instead of
+    /// livelocking forever.
+    #[instrument(skip(self, check_reuse))]
     pub fn lock_or_reuse(
         &self,
         key: &LockKey,
-        built_elsewhere: &dyn Fn() -> bool,
-    ) -> CargoResult<bool> {
+        check_reuse: &dyn Fn() -> ReuseStatus,
+    ) -> CargoResult<UnitAccess> {
+        let reuse_timeout = lock_reuse_timeout();
+        let wait_timeout = lock_wait_timeout(reuse_timeout);
+        self.lock_or_reuse_with_timeouts(key, check_reuse, reuse_timeout, wait_timeout)
+    }
+
+    fn lock_or_reuse_with_timeouts(
+        &self,
+        key: &LockKey,
+        check_reuse: &dyn Fn() -> ReuseStatus,
+        not_reusable_timeout: Duration,
+        overall_timeout: Duration,
+    ) -> CargoResult<UnitAccess> {
         let locks = self.locks.read().unwrap();
         let Some(lock) = locks.get(key) else {
             bail!("lock was not found in lock manager: {key}");
         };
         let file = lock.file();
+        let started = Instant::now();
         let mut backoff = Duration::from_millis(10);
+        let mut stalled_since: Option<Instant> = None;
         loop {
+            let overall_elapsed = started.elapsed();
+            if overall_elapsed >= overall_timeout {
+                bail!(
+                    "timed out after {overall_elapsed:?} waiting for lock on `{key}`; \
+                     retry with `CARGO_SHARE_WORKSPACE_UNITS=0` or `CARGO_FORK_ISOLATED=1`"
+                );
+            }
             match flock::try_lock_exclusive(file) {
                 Ok(()) => {
-                    tracing::trace!("building {key}");
-                    return Ok(true);
+                    // Guard immediately so any panic in `check_reuse` or error
+                    // during `downgrade_to_shared` unlocks the exclusive lock.
+                    let mut guard = FileUnlockGuard { file, active: true };
+                    match check_reuse() {
+                        ReuseStatus::Reusable => {
+                            flock::downgrade_to_shared(file)?;
+                            guard.active = false;
+                            // `flock(2)` / Windows lock downgrades are not
+                            // guaranteed atomic across platforms: re-verify
+                            // under the final shared lock that no other writer
+                            // replaced the unit during conversion.
+                            if check_reuse() == ReuseStatus::Reusable {
+                                tracing::trace!("reusing {key} after acquiring exclusive lock");
+                                return Ok(UnitAccess::SharedReuse);
+                            }
+                            flock::unlock(file)?;
+                            let remaining = overall_timeout.saturating_sub(started.elapsed());
+                            let sleep_for = backoff.min(remaining);
+                            tracing::trace!(
+                                "{key} changed during non-atomic downgrade, retrying in {sleep_for:?}"
+                            );
+                            std::thread::sleep(sleep_for);
+                            backoff = (backoff * 2).min(Duration::from_secs(1));
+                            continue;
+                        }
+                        ReuseStatus::NotReady => {
+                            tracing::trace!("building {key} (not ready)");
+                        }
+                        ReuseStatus::NotReusable(reason) => {
+                            tracing::trace!("building {key} (not reusable: {reason})");
+                        }
+                    }
+                    guard.active = false;
+                    return Ok(UnitAccess::ExclusiveBuild);
                 }
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
-            tracing::trace!("{key} is busy, waiting for a shared lock");
-            flock::lock_shared(file)?;
-            if built_elsewhere() {
-                tracing::trace!("reusing {key}");
-                return Ok(false);
+            match flock::try_lock_shared(file) {
+                Ok(()) => {
+                    // No writer holds the exclusive lock right now; check if
+                    // the unit on disk is complete and compatible.
+                    match check_reuse() {
+                        ReuseStatus::Reusable => {
+                            tracing::trace!("reusing {key}");
+                            return Ok(UnitAccess::SharedReuse);
+                        }
+                        status => {
+                            flock::unlock(file)?;
+                            let reason = match status {
+                                ReuseStatus::NotReady => {
+                                    "unit remained incomplete while no builder held the exclusive lock"
+                                }
+                                ReuseStatus::NotReusable(r) => r,
+                                ReuseStatus::Reusable => unreachable!(),
+                            };
+                            let since = *stalled_since.get_or_insert_with(Instant::now);
+                            let elapsed = since.elapsed();
+                            if elapsed >= not_reusable_timeout {
+                                bail!(
+                                    "timed out after {elapsed:?} waiting for exclusive lock on `{key}`: \
+                                     unit is held by another build and cannot be reused ({reason}); \
+                                     retry with `CARGO_SHARE_WORKSPACE_UNITS=0` or `CARGO_FORK_ISOLATED=1`"
+                                );
+                            }
+                            let remaining = not_reusable_timeout
+                                .saturating_sub(elapsed)
+                                .min(overall_timeout.saturating_sub(started.elapsed()));
+                            let sleep_for = backoff.min(remaining);
+                            tracing::trace!(
+                                "{key} is held and not reusable ({reason}), retrying in {sleep_for:?}"
+                            );
+                            std::thread::sleep(sleep_for);
+                        }
+                    }
+                }
+                Err(TryLockError::WouldBlock) => {
+                    // An active writer holds the exclusive lock right now; wait
+                    // patiently within `overall_timeout` without tripping the
+                    // shorter `not_reusable_timeout`.
+                    let remaining = overall_timeout.saturating_sub(overall_elapsed);
+                    let sleep_for = backoff.min(remaining);
+                    tracing::trace!(
+                        "{key} is actively being built by another Cargo, retrying in {sleep_for:?}"
+                    );
+                    std::thread::sleep(sleep_for);
+                }
+                Err(TryLockError::Error(e)) => return Err(e.into()),
             }
-            flock::unlock(file)?;
-            tracing::trace!("{key} is locked but not built yet, retrying in {backoff:?}");
-            std::thread::sleep(backoff);
             backoff = (backoff * 2).min(Duration::from_secs(1));
         }
     }
@@ -229,6 +502,36 @@ fn open_current_lock(mut open: impl FnMut() -> CargoResult<FileLock>) -> CargoRe
             return Ok(lock);
         }
         tracing::debug!("{} was replaced while locking it", lock.path().display());
+    }
+}
+
+/// Non-blocking, deadline-bounded counterpart to [`open_current_lock`] used
+/// during build preparation so `.gc-lock` acquisition also obeys
+/// `CARGO_LOCK_WAIT_TIMEOUT_MS`.
+fn try_open_current_lock_with_deadline(
+    fs: &Filesystem,
+    lock_name: &OsStr,
+    deadline: Instant,
+) -> CargoResult<FileLock> {
+    let mut backoff = Duration::from_millis(10);
+    loop {
+        if let Some(lock) = fs.try_open_ro_shared_create(lock_name)? {
+            if is_current_lock(lock.file(), lock.path()) {
+                return Ok(lock);
+            }
+            tracing::debug!("{} was replaced while locking it", lock.path().display());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            bail!(
+                "timed out waiting for GC lock `{}` during build preparation; \
+                 retry with `CARGO_SHARE_WORKSPACE_UNITS=0` or `CARGO_FORK_ISOLATED=1`",
+                fs.as_path_unlocked().join(lock_name).display()
+            );
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(backoff.min(remaining));
+        backoff = (backoff * 2).min(Duration::from_secs(1));
     }
 }
 
@@ -314,6 +617,68 @@ mod tests {
         std::fs::write(tmp.join(GC_LOCK_FILE), "").unwrap();
         assert!(!is_current_lock(lock.file(), lock.path()));
         drop(lock);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn lock_or_reuse_times_out_on_non_reusable_unit() {
+        let tmp = std::env::temp_dir().join(format!("locking-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let gctx = GlobalContext::default().unwrap();
+        let lock_path = tmp.join(".lock");
+        let fs = Filesystem::new(tmp.clone());
+        // Another reader holds a shared lock on the same file.
+        let other_reader = fs.open_ro_shared_create(".lock", &gctx, "other").unwrap();
+
+        let manager = LockManager::new();
+        let key = LockKey(lock_path.clone());
+        let our_lock = fs.open_ro_shared_create(".lock", &gctx, "ours").unwrap();
+        flock::unlock(our_lock.file()).unwrap();
+        manager.locks.write().unwrap().insert(key.clone(), our_lock);
+
+        let err = manager
+            .lock_or_reuse_with_timeouts(
+                &key,
+                &|| ReuseStatus::NotReusable("environment variable mismatch"),
+                Duration::from_millis(80),
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("cannot be reused"), "{msg}");
+        assert!(msg.contains("environment variable mismatch"), "{msg}");
+        assert!(msg.contains("CARGO_FORK_ISOLATED=1"), "{msg}");
+
+        // Persistent `NotReady` while no writer holds the exclusive lock must
+        // also time out instead of looping forever.
+        let err_not_ready = manager
+            .lock_or_reuse_with_timeouts(
+                &key,
+                &|| ReuseStatus::NotReady,
+                Duration::from_millis(80),
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+        let msg_nr = err_not_ready.to_string();
+        assert!(msg_nr.contains("remained incomplete"), "{msg_nr}");
+
+        // Once the other reader drops its shared lock, acquiring exclusive lock
+        // and seeing `Reusable` immediately downgrades and returns `SharedReuse`.
+        drop(other_reader);
+        let decision = manager
+            .lock_or_reuse_with_timeouts(
+                &key,
+                &|| ReuseStatus::Reusable,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(decision, UnitAccess::SharedReuse);
+        // Verify another reader can still take a shared lock (i.e. we downgraded).
+        let third_reader = fs.open_ro_shared_create(".lock", &gctx, "third").unwrap();
+        drop(third_reader);
+        drop(manager);
         std::fs::remove_dir_all(tmp).unwrap();
     }
 }

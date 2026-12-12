@@ -846,6 +846,12 @@ impl GlobalContext {
         self.env.get_env_os(key)
     }
 
+    /// Returns a cloned snapshot of the process environment variables held by
+    /// this [`GlobalContext`], suitable for worker-thread checks.
+    pub fn env_snapshot(&self) -> Env {
+        self.env.clone()
+    }
+
     /// Get a string config value.
     ///
     /// See `get` for more details.

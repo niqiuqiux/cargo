@@ -229,23 +229,23 @@ impl SharedUnits {
         })
     }
 
-    /// Whether a content-keyed unit in `unit_dir` has a `.cargo-checkout`
-    /// marker proving it was built cleanly and can be reused by `checkout`
-    /// after another concurrent Cargo finished compiling it.
-    pub fn marker_reusable(unit_dir: &Path, checkout: &str) -> bool {
+    /// Classifies the `.cargo-checkout` marker of a content-keyed unit in
+    /// `unit_dir` when another concurrent Cargo may have finished compiling it.
+    pub fn marker_status(unit_dir: &Path, checkout: &str) -> MarkerStatus {
         let marker = unit_dir.join(MARKER);
         let Ok(text) = fs::read_to_string(&marker) else {
-            return false;
+            return MarkerStatus::Missing;
         };
         let mut lines = text.lines();
         let builder = lines.next().unwrap_or("");
         if builder.is_empty() {
-            return false;
+            return MarkerStatus::Missing;
         }
         match lines.next() {
-            None => true,
-            Some(BOUND) => builder == checkout,
-            Some(UNVERIFIED) | Some(_) => false,
+            None => MarkerStatus::Reusable,
+            Some(BOUND) if builder == checkout => MarkerStatus::Reusable,
+            Some(BOUND) => MarkerStatus::BoundToOtherCheckout,
+            Some(UNVERIFIED) | Some(_) => MarkerStatus::Unverified,
         }
     }
 
@@ -323,6 +323,18 @@ pub enum Reuse {
     Mtime,
     /// Not reusable by this checkout: always rebuild.
     Rebuild(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerStatus {
+    /// Marker proves the unit can be reused by this checkout.
+    Reusable,
+    /// Marker has not been written yet (or is empty).
+    Missing,
+    /// Unit read a checkout-specific path variable under a different checkout.
+    BoundToOtherCheckout,
+    /// Unit source files changed while being built or marker state is unknown.
+    Unverified,
 }
 
 pub struct Record {

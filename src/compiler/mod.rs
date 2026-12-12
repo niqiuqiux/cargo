@@ -66,7 +66,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufWriter, Write};
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{Context as _, Error};
 use cargo_platform::{Cfg, Platform};
@@ -93,6 +93,7 @@ pub(crate) use self::fingerprint::DirtyReason;
 pub use self::fingerprint::RustdocFingerprint;
 pub use self::job_queue::Freshness;
 use self::job_queue::{Job, JobQueue, JobState, Work};
+use self::locking::{LockKey, ReuseStatus, UnitAccess};
 pub(crate) use self::layout::Layout;
 pub use self::lto::Lto;
 use self::output_depinfo::output_depinfo;
@@ -102,7 +103,6 @@ use self::trim_paths::trim_paths_args_rustdoc;
 use self::unit_graph::UnitDep;
 
 use crate::compiler::future_incompat::FutureIncompatReport;
-use crate::compiler::locking::LockKey;
 use crate::compiler::timings::SectionTiming;
 pub use crate::compiler::unit::Unit;
 pub use crate::compiler::unit::UnitIndex;
@@ -235,14 +235,41 @@ fn compile<'gctx>(
         // we've got everything constructed.
         fingerprint::prepare_init(build_runner, unit)?;
 
-        let job = if unit.mode.is_run_custom_build() {
-            custom_build::prepare(build_runner, unit)?
+        let captured_dep_gens = build_runner
+            .bcx
+            .gctx
+            .cli_unstable()
+            .fine_grain_locking
+            .then(|| Arc::new(Mutex::new(None)));
+        let (mut job, reuse_hook) = if unit.mode.is_run_custom_build() {
+            let enable_shared_reuse =
+                lock.is_some() && build_runner.files().is_shared_unit(unit);
+            custom_build::prepare_with_reuse(
+                build_runner,
+                unit,
+                enable_shared_reuse,
+                captured_dep_gens.clone(),
+            )?
         } else if unit.mode.is_doc_test() {
             // We run these targets later, so this is just a no-op for now.
-            Job::new_fresh()
+            (Job::new_fresh(), None)
         } else {
             let force = exec.force_rebuild(unit) || force_rebuild;
-            let mut job = fingerprint::prepare_target(build_runner, unit, force)?;
+            let is_shared_target = lock.is_some()
+                && (build_runner.files().is_shared_unit(unit)
+                    || build_runner
+                        .shared_units
+                        .as_ref()
+                        .is_some_and(|s| s.content(unit).is_some()));
+            let is_reusable_shared = is_shared_target && !force;
+            let access = is_shared_target.then(|| Arc::new(Mutex::new(UnitAccess::Pending)));
+            let mut job = fingerprint::prepare_target_with_access(
+                build_runner,
+                unit,
+                force,
+                access.clone(),
+                captured_dep_gens.clone(),
+            )?;
             let fresh_work = |build_runner: &mut BuildRunner<'_, '_>| -> CargoResult<Work> {
                 let output_options = OutputOptions::for_fresh(build_runner, unit);
                 let manifest = ManifestErrorContext::new(build_runner, unit);
@@ -256,9 +283,11 @@ fn compile<'gctx>(
                 // Need to link targets on both the dirty and fresh.
                 Ok(work.then(link_targets(build_runner, unit, true)?))
             };
-            // Set for a dirty shared unit: tells whether another Cargo built
-            // it while this one waited for its lock.
-            let mut reuse_check = None;
+            // Set for a dirty shared unit: locks/checks once and records
+            // `UnitAccess` so the job body never re-evaluates and enters write
+            // work under a shared lock. Forced rebuilds never reuse, while
+            // still acquiring locks with bounded non-blocking waits.
+            let mut reuse_hook = None;
             job.before(if job.freshness().is_dirty() {
                 let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
                     rustdoc(build_runner, unit)?
@@ -266,64 +295,100 @@ fn compile<'gctx>(
                     rustc(build_runner, unit, exec)?
                 };
                 let work = work.then(link_targets(build_runner, unit, false)?);
-                // Another Cargo may build a shared unit (either in shared-deps
-                // or a content-keyed workspace unit) while this one waits for
-                // the exclusive lock below; reuse its output then.
-                let is_reusable_shared = build_runner.files().is_shared_unit(unit)
-                    || build_runner
-                        .shared_units
-                        .as_ref()
-                        .is_some_and(|s| s.content(unit).is_some());
-                match fingerprint::built_elsewhere(build_runner, unit) {
-                    Some(built_elsewhere) if lock.is_some() && is_reusable_shared => {
-                        let built_elsewhere: Arc<dyn Fn() -> bool + Send + Sync> =
-                            Arc::new(built_elsewhere);
-                        reuse_check = Some(Arc::clone(&built_elsewhere));
-                        let fresh = fresh_work(build_runner)?;
-                        Work::new(move |state| {
-                            if built_elsewhere() {
-                                fresh.call(state)
-                            } else {
-                                work.call(state)
+                if let Some(access) = access {
+                    if is_reusable_shared {
+                        if let Some(check_reuse) = fingerprint::built_elsewhere(build_runner, unit)
+                        {
+                            let check_reuse: Arc<dyn Fn() -> ReuseStatus + Send + Sync> =
+                                Arc::new(check_reuse);
+                            reuse_hook = Some((Arc::clone(&access), check_reuse));
+                            let fresh = fresh_work(build_runner)?;
+                            Work::new(move |state| match *access.lock().unwrap() {
+                                UnitAccess::SharedReuse => fresh.call(state),
+                                UnitAccess::ExclusiveBuild => work.call(state),
+                                UnitAccess::Pending => {
+                                    anyhow::bail!("unit lock decision was not initialized")
+                                }
+                            })
+                        } else {
+                            work
+                        }
+                    } else {
+                        // Forced rebuild on a shared unit: never reuse, still
+                        // use bounded non-blocking lock acquisition.
+                        let never_reuse: Arc<dyn Fn() -> ReuseStatus + Send + Sync> =
+                            Arc::new(|| ReuseStatus::NotReusable("forced rebuild"));
+                        reuse_hook = Some((Arc::clone(&access), never_reuse));
+                        Work::new(move |state| match *access.lock().unwrap() {
+                            UnitAccess::ExclusiveBuild => work.call(state),
+                            UnitAccess::SharedReuse => {
+                                anyhow::bail!("forced rebuild unexpectedly entered SharedReuse")
+                            }
+                            UnitAccess::Pending => {
+                                anyhow::bail!("unit lock decision was not initialized")
                             }
                         })
                     }
-                    _ => work,
+                } else {
+                    work
                 }
             } else {
                 fresh_work(build_runner)?
             });
 
-            // If -Zfine-grain-locking is enabled, we wrap the job with an upgrade to exclusive
-            // lock before starting, then downgrade to a shared lock after the job is finished.
-            if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {
-                if let Some(lock) = lock {
-                    if job.freshness().is_dirty() {
-                        // Here we unlock the current shared lock to avoid deadlocking with other cargo
-                        // processes. Then we configure our compile job to take an exclusive lock
-                        // before starting. Once we are done compiling (including both rmeta and rlib)
-                        // we downgrade to a shared lock to allow other cargo's to read the build unit.
-                        // We will hold this shared lock for the remainder of compilation to prevent
-                        // other cargo from re-compiling while we are still using the unit.
-                        build_runner.lock_manager.unlock(&lock)?;
-                        let fingerprint = build_runner.files().fingerprint_file_path(unit, "");
-                        job.before(match reuse_check {
-                            Some(built_elsewhere) => {
-                                prebuild_lock_or_reuse(lock.clone(), built_elsewhere, fingerprint)
-                            }
-                            None => prebuild_lock_exclusive(lock.clone(), fingerprint),
-                        });
-                        job.after(downgrade_lock_to_shared(lock));
+            (job, reuse_hook)
+        };
+
+        // If -Zfine-grain-locking is enabled, wrap dirty units (including
+        // `RunCustomBuild`) with an RAII-guarded exclusive lock upgrade (or
+        // bounded `lock_or_reuse` for shared units) so errors and panics always
+        // release exclusive locks immediately instead of deadlocking peers.
+        if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {
+            if let Some(lock) = lock {
+                if job.freshness().is_dirty() {
+                    build_runner.lock_manager.unlock(&lock)?;
+                    let fingerprint = build_runner.files().fingerprint_file_path(unit, "");
+                    let timestamp_file = build_runner.files().timestamp_file(unit);
+                    let (dep_timestamps, expected_outputs) =
+                        fingerprint::unit_commit_guards(build_runner, unit);
+                    let may_omit_expected_outputs = if unit.mode.is_run_custom_build() {
+                        false
                     } else {
-                        // Fresh units keep their shared `.lock` until Cargo exits,
-                        // so they no longer need the separate queued-unit GC lock.
-                        build_runner.lock_manager.release_gc_lock(&lock);
+                        let tool_flags = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
+                            &unit.rustdocflags
+                        } else {
+                            &unit.rustflags
+                        };
+                        args_may_omit_expected_outputs(
+                            build_runner.bcx.extra_args_for(unit).map(Vec::as_slice),
+                        ) || args_may_omit_expected_outputs(Some(tool_flags))
+                    };
+                    let commit_ctx = UnitCommitContext {
+                        fingerprint,
+                        timestamp_file,
+                        dep_timestamps,
+                        expected_outputs,
+                        may_omit_expected_outputs,
+                        captured_dep_gens,
+                    };
+                    match reuse_hook {
+                        Some((access, check_reuse)) => {
+                            job.wrap(move |inner| {
+                                wrap_lock_or_reuse(lock, check_reuse, commit_ctx, access, inner)
+                            });
+                        }
+                        None => {
+                            job.wrap(move |inner| wrap_lock_exclusive(lock, commit_ctx, inner));
+                        }
                     }
+                } else {
+                    // Fresh units keep their shared `.lock` until Cargo exits,
+                    // so they no longer need the separate queued-unit GC lock.
+                    build_runner.lock_manager.release_gc_lock(&lock);
                 }
             }
+        }
 
-            job
-        };
         jobs.enqueue(build_runner, unit, job)?;
     }
 
@@ -533,7 +598,7 @@ fn rustc(
         };
 
         state.running(&rustc);
-        let timestamp = paths::set_invocation_time(&timestamp_file)?;
+        let timestamp = fingerprint::stamp_invocation_time(&timestamp_file)?;
         if let Some(sbom) = sbom {
             for file in sbom_files {
                 tracing::debug!("writing sbom to {}", file.display());
@@ -733,36 +798,226 @@ fn verbose_if_simple_exit_code(err: Error) -> Error {
     }
 }
 
-/// Takes the exclusive lock on a dirty unit, then clears its stale
-/// `fingerprint` (see [`fingerprint::clear_fingerprint`]).
-fn prebuild_lock_exclusive(lock: LockKey, fingerprint: PathBuf) -> Work {
+/// RAII guard that unlocks an exclusive unit lock on error return or panic
+/// unwind unless explicitly disarmed after downgrading to a shared lock.
+struct ExclusiveLockGuard<'a, 'b, 'gctx> {
+    state: &'a JobState<'b, 'gctx>,
+    lock: &'a LockKey,
+    active: bool,
+}
+
+impl Drop for ExclusiveLockGuard<'_, '_, '_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.state.unlock(self.lock);
+        }
+    }
+}
+
+struct UnitCommitContext {
+    fingerprint: PathBuf,
+    timestamp_file: PathBuf,
+    dep_timestamps: Vec<PathBuf>,
+    expected_outputs: Vec<PathBuf>,
+    may_omit_expected_outputs: bool,
+    captured_dep_gens: Option<fingerprint::CapturedDepGens>,
+}
+
+/// Returns whether explicit extra rustc/rustdoc arguments may legitimately
+/// omit or redirect Cargo's predicted default output files (e.g. `cargo rustc
+/// -- --emit=asm`, `--print=...`, `-o`, `--out-dir`, `--crate-type`,
+/// `-Zunpretty`, `-Zno-codegen`). Ordinary flags like `--cfg`, `-C opt-level`,
+/// or rustdoc's internal `--document-private-items` return `false`.
+fn args_may_omit_expected_outputs(args: Option<&[String]>) -> bool {
+    let Some(args) = args else {
+        return false;
+    };
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        if matches!(
+            arg,
+            "--emit"
+                | "--print"
+                | "-o"
+                | "--out-dir"
+                | "--output"
+                | "--crate-type"
+                | "-Zno-codegen"
+                | "--version"
+                | "-V"
+                | "--help"
+                | "-h"
+        ) || arg.starts_with("--emit=")
+            || arg.starts_with("--print=")
+            || arg.starts_with("--out-dir=")
+            || arg.starts_with("--output=")
+            || arg.starts_with("--crate-type=")
+            || arg.starts_with("-Zunpretty")
+        {
+            return true;
+        }
+        if arg == "-Z" {
+            if let Some(next) = iter.next() {
+                if next == "no-codegen" || next.starts_with("unpretty") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_committed_outputs(ctx: &UnitCommitContext) -> CargoResult<Vec<PathBuf>> {
+    let mut committed = Vec::with_capacity(ctx.expected_outputs.len());
+    for p in &ctx.expected_outputs {
+        match fs::metadata(p) {
+            Ok(_) => committed.push(p.clone()),
+            Err(e)
+                if ctx.may_omit_expected_outputs && e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                // Explicit output-altering rustc flags (e.g. `--emit=asm` or
+                // `--print`) may intentionally omit default predicted artifacts.
+            }
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(format!(
+                    "expected build output `{}` missing before lock downgrade",
+                    p.display()
+                )));
+            }
+        }
+    }
+    Ok(committed)
+}
+
+fn verify_committed_after_downgrade(
+    lock: &LockKey,
+    ctx: &UnitCommitContext,
+    committed_fp: &[u8],
+    committed_ts: Option<&[u8]>,
+    committed_outputs: &[PathBuf],
+) -> CargoResult<()> {
+    let cur_fp = fs::read(&ctx.fingerprint).ok();
+    if cur_fp.as_deref() != Some(committed_fp) || !ctx.fingerprint.with_extension("json").is_file()
+    {
+        anyhow::bail!(
+            "build unit `{lock}` fingerprint was modified during lock downgrade; \
+             retry with `CARGO_FORK_ISOLATED=1`"
+        );
+    }
+    if let Some(expected_ts) = committed_ts {
+        if fs::read(&ctx.timestamp_file).ok().as_deref() != Some(expected_ts) {
+            anyhow::bail!(
+                "build unit `{lock}` timestamp was modified during lock downgrade; \
+                 retry with `CARGO_FORK_ISOLATED=1`"
+            );
+        }
+        for output in committed_outputs {
+            if fs::metadata(output).is_err() {
+                anyhow::bail!(
+                    "build unit `{lock}` output `{}` disappeared during lock downgrade; \
+                     retry with `CARGO_FORK_ISOLATED=1`",
+                    output.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Wraps a dirty non-shared unit with an RAII-guarded exclusive lock upgrade,
+/// capturing direct dependency build generations before running `inner`,
+/// clearing stale fingerprints, and fail-closed verifying commit integrity
+/// after downgrading to a shared lock.
+fn wrap_lock_exclusive(lock: LockKey, ctx: UnitCommitContext, inner: Work) -> Work {
     Work::new(move |state| {
         state.lock_exclusive(&lock)?;
-        fingerprint::clear_fingerprint(&fingerprint)
+        let mut guard = ExclusiveLockGuard {
+            state,
+            lock: &lock,
+            active: true,
+        };
+        if let Some(slot) = &ctx.captured_dep_gens {
+            fingerprint::capture_dep_gens_into(&ctx.dep_timestamps, slot)?;
+        }
+        fingerprint::clear_fingerprint(&ctx.fingerprint)?;
+        inner.call(state)?;
+        let committed_fp = fs::read(&ctx.fingerprint)
+            .with_context(|| format!("missing committed fingerprint `{}`", ctx.fingerprint.display()))?;
+        let committed_ts = if !ctx.expected_outputs.is_empty() {
+            Some(fs::read(&ctx.timestamp_file).with_context(|| {
+                format!("missing committed timestamp `{}`", ctx.timestamp_file.display())
+            })?)
+        } else {
+            None
+        };
+        let committed_outputs = collect_committed_outputs(&ctx)?;
+        state.downgrade_to_shared(&lock)?;
+        guard.active = false;
+        verify_committed_after_downgrade(
+            &lock,
+            &ctx,
+            &committed_fp,
+            committed_ts.as_deref(),
+            &committed_outputs,
+        )
     })
 }
 
-/// Like [`prebuild_lock_exclusive`], but for a shared unit another Cargo may
-/// build first; see [`locking::LockManager::lock_or_reuse`]. The fingerprint
-/// is only cleared when this Cargo builds the unit, never while it reuses one
-/// built elsewhere.
-fn prebuild_lock_or_reuse(
+/// Like [`wrap_lock_exclusive`], but for a shared unit another Cargo may build
+/// first; see [`locking::LockManager::lock_or_reuse`]. On `ExclusiveBuild`, an
+/// RAII guard is armed immediately before touching `access` so any error or
+/// panic unwind unlocks the exclusive lock.
+fn wrap_lock_or_reuse(
     lock: LockKey,
-    built_elsewhere: Arc<dyn Fn() -> bool + Send + Sync>,
-    fingerprint: PathBuf,
+    check_reuse: Arc<dyn Fn() -> ReuseStatus + Send + Sync>,
+    ctx: UnitCommitContext,
+    access: Arc<Mutex<UnitAccess>>,
+    inner: Work,
 ) -> Work {
     Work::new(move |state| {
-        if state.lock_or_reuse(&lock, &*built_elsewhere)? {
-            fingerprint::clear_fingerprint(&fingerprint)?;
+        let decision = state.lock_or_reuse(&lock, &*check_reuse)?;
+        match decision {
+            UnitAccess::ExclusiveBuild => {
+                // Arm RAII guard immediately before touching `access` or any
+                // fallible operation so panics/errors always unlock immediately.
+                let mut guard = ExclusiveLockGuard {
+                    state,
+                    lock: &lock,
+                    active: true,
+                };
+                *access.lock().unwrap() = UnitAccess::ExclusiveBuild;
+                if let Some(slot) = &ctx.captured_dep_gens {
+                    fingerprint::capture_dep_gens_into(&ctx.dep_timestamps, slot)?;
+                }
+                fingerprint::clear_fingerprint(&ctx.fingerprint)?;
+                inner.call(state)?;
+                let committed_fp = fs::read(&ctx.fingerprint).with_context(|| {
+                    format!("missing committed fingerprint `{}`", ctx.fingerprint.display())
+                })?;
+                let committed_ts = if !ctx.expected_outputs.is_empty() {
+                    Some(fs::read(&ctx.timestamp_file).with_context(|| {
+                        format!("missing committed timestamp `{}`", ctx.timestamp_file.display())
+                    })?)
+                } else {
+                    None
+                };
+                let committed_outputs = collect_committed_outputs(&ctx)?;
+                state.downgrade_to_shared(&lock)?;
+                guard.active = false;
+                verify_committed_after_downgrade(
+                    &lock,
+                    &ctx,
+                    &committed_fp,
+                    committed_ts.as_deref(),
+                    &committed_outputs,
+                )
+            }
+            UnitAccess::SharedReuse => {
+                *access.lock().unwrap() = UnitAccess::SharedReuse;
+                inner.call(state)
+            }
+            UnitAccess::Pending => anyhow::bail!("unit lock decision was not initialized"),
         }
-        Ok(())
-    })
-}
-
-fn downgrade_lock_to_shared(lock: LockKey) -> Work {
-    Work::new(move |state| {
-        state.downgrade_to_shared(&lock)?;
-        Ok(())
     })
 }
 
@@ -1251,7 +1506,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
             }
         };
         state.running(&rustdoc);
-        let timestamp = paths::set_invocation_time(&timestamp_file)?;
+        let timestamp = fingerprint::stamp_invocation_time(&timestamp_file)?;
 
         let (stats, result) = rustdoc.exec_with_streaming(
             &mut |line| on_stdout_line(state, line, package_id, &target),

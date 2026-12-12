@@ -100,6 +100,10 @@ pub struct BuildRunner<'a, 'gctx> {
     /// checkouts of a repository share them.
     pub shared_units: Option<super::shared_units::SharedUnits>,
 
+    /// Shared process environment snapshot cloned once per build for worker-
+    /// thread reuse checks (`built_elsewhere` / `custom_build_built_elsewhere`).
+    pub env_snapshot: Arc<cargo_util_config::Env>,
+
     /// Keeps other Cargos from building this checkout until the build ends.
     /// Declared last so that they are released after every other lock.
     _checkout_lock: Option<FileLock>,
@@ -148,6 +152,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             unused_dep_state: UnusedDepState::new(bcx),
             lock_manager: Arc::new(LockManager::new()),
             shared_units: None,
+            env_snapshot: Arc::new(bcx.gctx.env_snapshot()),
             _checkout_lock: None,
             _project_lock: None,
         })
@@ -209,6 +214,9 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         self.lto = super::lto::generate(self.bcx)?;
         self.prepare_units()?;
         self.prepare()?;
+        if self.bcx.gctx.cli_unstable().fine_grain_locking {
+            self.lock_manager.lock_all_shared(&self)?;
+        }
         custom_build::build_map(&mut self)?;
         self.check_collisions()?;
         self.compute_metadata_for_doc_units();
@@ -237,6 +245,34 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
 
         // Now that we've figured out everything that we're going to do, do it!
         queue.execute(&mut self)?;
+
+        // Retain shared per-unit GC locks across the entire test/doctest unit
+        // graph (covering test binaries, dylibs, build-script OUT_DIRs, and
+        // doctest externs) plus the shared project lock BEFORE build_dir_gc
+        // releases compile-time GC locks so neither per-unit GC nor cross-project
+        // `remove_project` can delete runtime artifacts while tests execute.
+        let has_test_roots = self
+            .bcx
+            .roots
+            .iter()
+            .any(|u| u.mode.is_any_test() || u.mode.is_doc_test());
+        if !crate::workspace::features::is_fork_defaults_disabled()
+            && self.bcx.gctx.cli_unstable().fine_grain_locking
+            && has_test_roots
+        {
+            let graph_unit_dirs = self
+                .bcx
+                .unit_graph
+                .keys()
+                .map(|u| self.files().build_unit_dir(u))
+                .collect::<Vec<_>>();
+            if !graph_unit_dirs.is_empty() {
+                self.compilation._test_gc_locks = self
+                    .lock_manager
+                    .retain_unit_gc_locks(self.bcx.gctx, graph_unit_dirs)?;
+            }
+            self.compilation._project_lock = self._project_lock.take();
+        }
 
         super::build_dir_gc::run(&self, build_start);
 
@@ -340,6 +376,286 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                     .insert(dir.clone().into_path_buf());
             }
         }
+        // Create immutable runtime snapshots for queued test binaries, per-
+        // `CompileKind` dynamic libraries, and doctest `--extern`/`-L` inputs
+        // while we still hold `_checkout_lock` and unit locks. Staged inside a
+        // random RAII `TempDir` under `.cargo-test-staging` and exclusively
+        // locked via `snapshot.lock` BEFORE atomically renaming into `tmp/`.
+        // Skipped for `--no-run`.
+        if !crate::workspace::features::is_fork_defaults_disabled()
+            && self.bcx.build_config.snapshot_test_outputs
+            && (!self.compilation.tests.is_empty() || !self.compilation.to_doc_test.is_empty())
+        {
+            let build_root = self.bcx.ws.build_dir().into_path_unlocked();
+            let target_root = self.bcx.ws.target_dir().into_path_unlocked();
+            let shared_root = self.bcx.ws.shared_deps_dir();
+            let staging_root = build_root.join(".cargo-test-staging");
+            let tmp_root = build_root.join("tmp");
+            cargo_util::paths::create_dir_all(&staging_root)?;
+            cargo_util::paths::create_dir_all(&tmp_root)?;
+            let staged_temp = tempfile::Builder::new()
+                .prefix(".cargo-test-run-")
+                .tempdir_in(&staging_root)?;
+            let staged_dir = staged_temp.path().to_path_buf();
+            let snap_lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(staged_dir.join("snapshot.lock"))?;
+            crate::util::flock::lock_exclusive(&snap_lock)?;
+
+            let bins_dir = staged_dir.join("bins");
+            cargo_util::paths::create_dir_all(&bins_dir)?;
+            let mut snapshot_entries = Vec::new();
+            for (idx, test_out) in self.compilation.tests.iter().enumerate() {
+                let src = &test_out.path;
+                if !src.is_file() {
+                    continue;
+                }
+                let file_name = src
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("test");
+                let rel = format!("bins/{idx}-{file_name}");
+                let dst = staged_dir.join(&rel);
+                if std::fs::hard_link(src, &dst).is_err() {
+                    std::fs::copy(src, &dst)?;
+                }
+                snapshot_entries.push((src.clone(), rel));
+            }
+
+            let is_managed_dir = |p: &Path| {
+                p.starts_with(&build_root)
+                    || p.starts_with(&target_root)
+                    || shared_root.as_ref().is_some_and(|s| p.starts_with(s))
+            };
+            let is_dylib_name = |name: &str| {
+                name.ends_with(".so")
+                    || name.contains(".so.")
+                    || name.ends_with(".dylib")
+                    || name.ends_with(".dll")
+            };
+
+            // Freeze runtime dynamic libraries per `CompileKind`, reusing
+            // Cargo's exact `filter_dynamic_search_path` filtering and search
+            // order, and copying (never hardlinking) so in-place rewrites or
+            // symlinks from build scripts cannot mutate frozen snapshots.
+            let mut lib_rel_dirs: HashMap<CompileKind, Vec<PathBuf>> = HashMap::default();
+            for (kind_idx, &kind) in self.bcx.all_kinds.iter().enumerate() {
+                let mut ordered_dirs = Vec::new();
+                if let Some(root_out) = self.compilation.root_output.get(&kind) {
+                    ordered_dirs.extend(super::filter_dynamic_search_path(
+                        self.compilation.native_dirs.iter(),
+                        root_out,
+                    ));
+                    ordered_dirs.push(root_out.clone());
+                }
+                if let Some(paths) = self.compilation.dylibs_path.get(&kind) {
+                    ordered_dirs.extend(paths.iter().cloned());
+                }
+                let mut seen_dirs = HashSet::default();
+                let mut kind_rels = Vec::new();
+                for (dir_idx, dir) in ordered_dirs.into_iter().enumerate() {
+                    if !seen_dirs.insert(dir.clone()) || !is_managed_dir(&dir) {
+                        continue;
+                    }
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    let rel = PathBuf::from(format!("libs/k{kind_idx}/d{dir_idx}"));
+                    let dst_dir = staged_dir.join(&rel);
+                    let mut copied_any = false;
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        // Follow symlinks via `metadata` and copy target bytes
+                        // so neither symlinks nor in-place writes mutate snapshots.
+                        let Ok(meta) = std::fs::metadata(&path) else {
+                            continue;
+                        };
+                        if !meta.is_file() {
+                            continue;
+                        }
+                        let name = entry.file_name();
+                        let Some(name_str) = name.to_str() else {
+                            continue;
+                        };
+                        if !is_dylib_name(name_str) {
+                            continue;
+                        }
+                        if !copied_any {
+                            cargo_util::paths::create_dir_all(&dst_dir)?;
+                            copied_any = true;
+                        }
+                        std::fs::copy(&path, dst_dir.join(&name))?;
+                    }
+                    if copied_any {
+                        kind_rels.push(rel);
+                    }
+                }
+                if !kind_rels.is_empty() {
+                    lib_rel_dirs.insert(kind, kind_rels);
+                }
+            }
+
+            // Freeze doctest `--extern <name>=<path>` artifacts and managed
+            // `-L dependency=<dir>` directories so concurrent rebuilds cannot
+            // overwrite libraries while `rustdoc --test` runs.
+            let mut doctest_file_map: HashMap<PathBuf, PathBuf> = HashMap::default();
+            let mut doctest_dir_map: HashMap<PathBuf, PathBuf> = HashMap::default();
+            let mut doctest_arg_rewrites: Vec<(usize, usize, String, PathBuf)> = Vec::new();
+            for (dt_idx, doctest) in self.compilation.to_doc_test.iter().enumerate() {
+                let mut arg_idx = 0;
+                while arg_idx < doctest.args.len() {
+                    let arg = doctest.args[arg_idx].to_string_lossy();
+                    if arg == "--extern" && arg_idx + 1 < doctest.args.len() {
+                        let spec = doctest.args[arg_idx + 1].to_string_lossy();
+                        if let Some((crate_spec, raw_path)) = spec.split_once('=') {
+                            let src = PathBuf::from(raw_path);
+                            if src.is_file() && is_managed_dir(&src) {
+                                let rel = match doctest_file_map.get(&src) {
+                                    Some(rel) => rel.clone(),
+                                    None => {
+                                        let id = doctest_file_map.len();
+                                        let fname = src
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("lib");
+                                        let rel = PathBuf::from(format!(
+                                            "doctest-extern/{id}/{fname}"
+                                        ));
+                                        let dst = staged_dir.join(&rel);
+                                        if let Some(parent) = dst.parent() {
+                                            cargo_util::paths::create_dir_all(parent)?;
+                                        }
+                                        std::fs::copy(&src, &dst)?;
+                                        doctest_file_map.insert(src.clone(), rel.clone());
+                                        rel
+                                    }
+                                };
+                                doctest_arg_rewrites.push((
+                                    dt_idx,
+                                    arg_idx + 1,
+                                    format!("{crate_spec}="),
+                                    rel,
+                                ));
+                            }
+                        }
+                        arg_idx += 2;
+                        continue;
+                    }
+                    if arg == "-L" && arg_idx + 1 < doctest.args.len() {
+                        let spec = doctest.args[arg_idx + 1].to_string_lossy();
+                        if let Some((prefix, raw_dir)) = spec.split_once('=') {
+                            let src_dir = PathBuf::from(raw_dir);
+                            if src_dir.is_dir() && is_managed_dir(&src_dir) {
+                                let rel = match doctest_dir_map.get(&src_dir) {
+                                    Some(rel) => Some(rel.clone()),
+                                    None => {
+                                        let id = doctest_dir_map.len();
+                                        let rel = PathBuf::from(format!("doctest-deps/{id}"));
+                                        let dst_dir = staged_dir.join(&rel);
+                                        // Copy the entire managed search dir recursively
+                                        // (preserving subdirectories / framework bundles) and
+                                        // only rewrite if the copy succeeds completely.
+                                        if copy_dir_for_snapshot(&src_dir, &dst_dir, 16)
+                                            .unwrap_or(false)
+                                        {
+                                            doctest_dir_map.insert(src_dir.clone(), rel.clone());
+                                            Some(rel)
+                                        } else {
+                                            let _ = cargo_util::paths::remove_dir_all(&dst_dir);
+                                            None
+                                        }
+                                    }
+                                };
+                                if let Some(rel) = rel {
+                                    doctest_arg_rewrites.push((
+                                        dt_idx,
+                                        arg_idx + 1,
+                                        format!("{prefix}="),
+                                        rel,
+                                    ));
+                                }
+                            }
+                        }
+                        arg_idx += 2;
+                        continue;
+                    }
+                    arg_idx += 1;
+                }
+            }
+
+            // Freeze managed `compilation.native_dirs` entries (including `.a`
+            // and `.lib` static archives alongside dynamic libraries) so
+            // `run_doc_tests()` passes immutable `-L` native paths to rustdoc.
+            let mut doctest_native_rewrites: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+            if !self.compilation.to_doc_test.is_empty() {
+                for (nat_idx, native_entry) in self.compilation.native_dirs.iter().enumerate() {
+                    let raw = native_entry.to_string_lossy();
+                    let (prefix, dir_str) = match raw.split_once('=') {
+                        Some((kind, rest))
+                            if matches!(
+                                kind,
+                                "dependency" | "crate" | "native" | "framework" | "all"
+                            ) =>
+                        {
+                            (format!("{kind}="), rest)
+                        }
+                        _ => (String::new(), raw.as_ref()),
+                    };
+                    let src_dir = PathBuf::from(dir_str);
+                    if !src_dir.is_dir() || !is_managed_dir(&src_dir) {
+                        continue;
+                    }
+                    let rel = PathBuf::from(format!("doctest-native/{nat_idx}"));
+                    let dst_dir = staged_dir.join(&rel);
+                    // Only redirect `native_dirs` when the entire directory
+                    // (including framework bundles and subdirectories) was
+                    // copied cleanly; on any error keep the original path.
+                    if copy_dir_for_snapshot(&src_dir, &dst_dir, 16).unwrap_or(false) {
+                        doctest_native_rewrites.push((native_entry.clone(), prefix, rel));
+                    } else {
+                        let _ = cargo_util::paths::remove_dir_all(&dst_dir);
+                    }
+                }
+            }
+
+            let run_name = staged_dir.file_name().unwrap().to_owned();
+            let final_dir = tmp_root.join(run_name);
+            let staged_owned = staged_temp.keep();
+            let snap_dir_path = match std::fs::rename(&staged_owned, &final_dir) {
+                Ok(()) => final_dir,
+                Err(_) => staged_owned,
+            };
+            // Arm RAII ownership immediately after leaving `TempDir`.
+            let snap_guard = compilation::TestSnapshotDir::new(snap_dir_path.clone(), snap_lock);
+            for (src, rel) in snapshot_entries {
+                self.compilation
+                    .test_snapshots
+                    .insert(src, snap_dir_path.join(rel));
+            }
+            for (kind, rels) in lib_rel_dirs {
+                self.compilation.test_snapshot_lib_dirs.insert(
+                    kind,
+                    rels.into_iter().map(|r| snap_dir_path.join(r)).collect(),
+                );
+            }
+            for (dt_idx, arg_idx, prefix, rel) in doctest_arg_rewrites {
+                let mut val = std::ffi::OsString::from(prefix);
+                val.push(snap_dir_path.join(rel));
+                self.compilation.to_doc_test[dt_idx].args[arg_idx] = val;
+            }
+            for (orig_entry, prefix, rel) in doctest_native_rewrites {
+                let mut val = std::ffi::OsString::from(prefix);
+                val.push(snap_dir_path.join(rel));
+                self.compilation
+                    .test_snapshot_native_dirs
+                    .insert(orig_entry, PathBuf::from(val));
+            }
+            self.compilation._test_snapshot_dir = Some(snap_guard);
+        }
+
         // The lock is released when this returns; processes the caller runs
         // from the result, such as tests, are not part of the build.
         self.compilation.checkout_lock = None;
@@ -840,4 +1156,40 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 .insert(unit.clone(), self.files().metadata(metadata_unit));
         }
     }
+}
+
+/// Recursively copies a managed link/library search directory into an
+/// immutable snapshot directory, preserving subdirectories (such as macOS
+/// `.framework` bundles) while skipping Cargo internal lock/marker files.
+/// Propagates all I/O and metadata errors and bounds recursion depth so callers
+/// never substitute a partial snapshot for the original search path.
+fn copy_dir_for_snapshot(src: &Path, dst: &Path, remaining_depth: usize) -> CargoResult<bool> {
+    if remaining_depth == 0 {
+        anyhow::bail!("snapshot copy exceeded maximum directory depth at {}", src.display());
+    }
+    let mut copied_any = false;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(s) = name.to_str() {
+            if s == ".lock" || s.ends_with(".lock") || s.starts_with(".cargo-") {
+                continue;
+            }
+        }
+        let path = entry.path();
+        let meta = std::fs::metadata(&path)?;
+        if meta.is_dir() {
+            let sub_dst = dst.join(&name);
+            if copy_dir_for_snapshot(&path, &sub_dst, remaining_depth - 1)? {
+                copied_any = true;
+            }
+        } else if meta.is_file() {
+            if !copied_any {
+                cargo_util::paths::create_dir_all(dst)?;
+                copied_any = true;
+            }
+            std::fs::copy(&path, dst.join(&name))?;
+        }
+    }
+    Ok(copied_any)
 }

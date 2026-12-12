@@ -102,7 +102,9 @@ pub fn run_benches(ws: &Workspace<'_>, options: &TestOptions, args: &[&str]) -> 
 }
 
 fn compile_tests<'a>(ws: &Workspace<'a>, options: &TestOptions) -> CargoResult<Compilation<'a>> {
-    let mut compilation = ops::compile(ws, &options.compile_opts)?;
+    let mut compile_opts = options.compile_opts.clone();
+    compile_opts.build_config.snapshot_test_outputs = !options.no_run;
+    let mut compilation = ops::compile(ws, &compile_opts)?;
     compilation.tests.sort_by_key(|u| u.unit.clone());
     Ok(compilation)
 }
@@ -139,6 +141,7 @@ fn run_unit_tests(
             test_args,
             compilation,
             "unittests",
+            true,
         )?;
 
         if gctx.extra_verbose() {
@@ -229,7 +232,7 @@ fn run_doc_tests(
         }
 
         for native_dep in compilation.native_dirs.iter() {
-            p.arg("-L").arg(native_dep);
+            p.arg("-L").arg(compilation.doctest_native_dir(native_dep));
         }
 
         for arg in test_args {
@@ -299,6 +302,7 @@ fn display_no_run_information(
             test_args,
             compilation,
             exec_type,
+            false,
         )?;
         gctx.shell()
             .concise(|shell| shell.status("Executable", &exe_display))?;
@@ -324,6 +328,7 @@ fn cmd_builds(
     test_args: &[&str],
     compilation: &Compilation<'_>,
     exec_type: &str,
+    use_snapshot: bool,
 ) -> CargoResult<(String, ProcessBuilder)> {
     let test_path = unit.target.src_path().path().unwrap();
     let short_test_path = test_path.trim_prefix(unit.pkg.root()).display();
@@ -340,7 +345,12 @@ fn cmd_builds(
         ),
     };
 
-    let mut cmd = compilation.target_process(path, unit.kind, &unit.pkg, script_metas)?;
+    let exec_path = if use_snapshot {
+        compilation.test_exec_path(path)
+    } else {
+        path.as_path()
+    };
+    let mut cmd = compilation.target_process(exec_path, unit.kind, &unit.pkg, script_metas)?;
     cmd.args(test_args);
     if unit.target.harness() && gctx.shell().verbosity() == Verbosity::Quiet {
         cmd.arg("--quiet");

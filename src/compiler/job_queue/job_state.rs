@@ -8,7 +8,7 @@ use std::sync::Arc;
 use cargo_util::ProcessBuilder;
 
 use crate::compiler::future_incompat::FutureBreakageItem;
-use crate::compiler::locking::LockKey;
+use crate::compiler::locking::{LockKey, ReuseStatus, UnitAccess};
 use crate::compiler::timings::SectionTiming;
 use crate::context::WarningHandling;
 use crate::util::Queue;
@@ -165,13 +165,17 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
     pub fn lock_or_reuse(
         &self,
         lock: &LockKey,
-        built_elsewhere: &dyn Fn() -> bool,
-    ) -> CargoResult<bool> {
-        self.lock_manager.lock_or_reuse(lock, built_elsewhere)
+        check_reuse: &dyn Fn() -> ReuseStatus,
+    ) -> CargoResult<UnitAccess> {
+        self.lock_manager.lock_or_reuse(lock, check_reuse)
     }
 
     pub fn downgrade_to_shared(&self, lock: &LockKey) -> CargoResult<()> {
         self.lock_manager.downgrade_to_shared(lock)
+    }
+
+    pub fn unlock(&self, lock: &LockKey) -> CargoResult<()> {
+        self.lock_manager.unlock(lock)
     }
 
     pub fn on_section_timing_emitted(&self, section: SectionTiming) {

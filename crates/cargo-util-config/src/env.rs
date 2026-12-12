@@ -17,7 +17,7 @@ use anyhow::{Result, anyhow, bail};
 ///   This is only available for `CARGO_` prefixed environment keys.
 ///
 /// This type contains the env var snapshot and helper methods for both APIs.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Env {
     /// A snapshot of the process's environment variables.
     env: HashMap<OsString, OsString>,

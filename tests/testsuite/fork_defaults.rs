@@ -1309,3 +1309,655 @@ fn gc_preserves_foreign_outputs_by_default() {
         "explicit clean-foreign-outputs=true should remove stale foreign dirs"
     );
 }
+
+/// When a transitive dependency (`bar`) reads `option_env!` and rebuilds with a
+/// new value (keeping the same short fingerprint hash), downstream `foo` must
+/// still rebuild instead of reusing its stale pre-existing binary, and deleting
+/// an output artifact must force a rebuild even under `lock_or_reuse`.
+#[cargo_test]
+fn transitive_dep_env_change_and_missing_output_rebuild_downstream() {
+    let p = git::new("ws", |p| {
+        p.file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "foo"
+            version = "0.1.0"
+            edition = "2015"
+            [dependencies]
+            bar = { path = "bar" }
+            [workspace]
+            "#,
+        )
+        .file("src/main.rs", r#"fn main() { println!("{}", bar::tag()); }"#)
+        .file("bar/Cargo.toml", &basic_lib_manifest("bar"))
+        .file(
+            "bar/src/lib.rs",
+            r#"pub fn tag() -> &'static str { option_env!("APP_TAG").unwrap_or("none") }"#,
+        )
+    });
+
+    fork_cargo(&p, "run")
+        .env("APP_TAG", "alpha")
+        .with_stdout_data("alpha\n")
+        .run();
+
+    // Changing `APP_TAG` and rebuilding ONLY `bar` in a separate Cargo command,
+    // then explicitly forcing `bar`'s timestamp mtime EQUAL to `foo`'s mtime
+    // (simulating a coarse-granularity same-tick filesystem) must STILL
+    // invalidate `foo` on the normal Fresh path via `.dep-gens` and output `beta`.
+    let find_ts = |pkg: &str, filename: &str| {
+        let dir = shared_build_dir().join("debug/build").join(pkg);
+        let found: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path().join("fingerprint").join(filename))
+            .filter(|p| p.is_file())
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "expected unique timestamp `{filename}` under {}: {found:?}",
+            dir.display()
+        );
+        found.into_iter().next().unwrap()
+    };
+    let foo_ts = find_ts("foo", "bin-foo.timestamp");
+    let foo_mtime = filetime::FileTime::from_last_modification_time(&fs::metadata(&foo_ts).unwrap());
+
+    fork_cargo(&p, "build -p bar").env("APP_TAG", "beta").run();
+    let bar_ts = find_ts("bar", "lib-bar.timestamp");
+    // Force identical mtime while keeping bar's new nonce inside the file.
+    filetime::set_file_mtime(&bar_ts, foo_mtime).unwrap();
+
+    fork_cargo(&p, "run -p foo")
+        .env("APP_TAG", "beta")
+        .env("CARGO_LOG", "cargo::compiler::fingerprint=debug")
+        .with_stderr_contains("[..]dependency build generation changed for foo[..]")
+        .with_stdout_data("beta\n")
+        .run();
+
+    // Deleting `foo`'s compiled output inside its build unit must force a
+    // rebuild rather than being skipped by `lock_or_reuse`.
+    let foo_pkg_dir = shared_build_dir().join("debug/build/foo");
+    let mut removed_bin = false;
+    for entry in fs::read_dir(&foo_pkg_dir).unwrap().flatten() {
+        let out_bin = entry
+            .path()
+            .join("out")
+            .join(format!("foo{}", std::env::consts::EXE_SUFFIX));
+        if out_bin.is_file() {
+            fs::remove_file(&out_bin).unwrap();
+            removed_bin = true;
+        }
+    }
+    assert!(removed_bin, "expected compiled foo binary inside unit dir");
+    fork_cargo(&p, "run")
+        .env("APP_TAG", "beta")
+        .with_stderr_contains("[COMPILING] foo [..]")
+        .with_stdout_data("beta\n")
+        .run();
+}
+
+/// Two worktrees concurrently building a shared workspace binary with different
+/// compile-time `option_env!` values must not reuse each other's outputs.
+/// A deterministic barrier crate scheduled before `foo` ensures both Cargos
+/// have completed pre-locking and marked `foo` dirty before contending on `foo`.
+#[cargo_test]
+#[cfg(unix)]
+fn parallel_env_changed_units_are_not_reused() {
+    let barrier = paths::root().join("env-barrier");
+    fs::create_dir_all(&barrier).unwrap();
+    let gate_script = |mine: &str, other: &str| {
+        format!(
+            r#"
+            fn main() {{
+                let dir = std::path::PathBuf::from(std::env::var_os("ENV_BARRIER").unwrap());
+                std::fs::write(dir.join("{mine}.ready"), "").unwrap();
+                let start = std::time::Instant::now();
+                while !dir.join("{other}.ready").exists() {{
+                    assert!(start.elapsed().as_secs() < 60, "env barrier timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }}
+            }}
+            "#
+        )
+    };
+    let p = git::new("foo", |p| {
+        p.file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["app", "gate_a", "up_a1", "up_a2", "gate_b", "up_b1", "up_b2"]
+            resolver = "2"
+            "#,
+        )
+        .file("app/Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}", option_env!("APP_TAG").unwrap_or("none")); }"#,
+        )
+        .file("gate_a/Cargo.toml", &basic_lib_manifest("gate_a"))
+        .file("gate_a/src/lib.rs", "")
+        .file("gate_a/build.rs", &gate_script("a", "b"))
+        .file(
+            "up_a1/Cargo.toml",
+            "[package]\nname = \"up_a1\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\ngate_a = { path = \"../gate_a\" }\n",
+        )
+        .file("up_a1/src/lib.rs", "")
+        .file(
+            "up_a2/Cargo.toml",
+            "[package]\nname = \"up_a2\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\nup_a1 = { path = \"../up_a1\" }\n",
+        )
+        .file("up_a2/src/lib.rs", "")
+        .file("gate_b/Cargo.toml", &basic_lib_manifest("gate_b"))
+        .file("gate_b/src/lib.rs", "")
+        .file("gate_b/build.rs", &gate_script("b", "a"))
+        .file(
+            "up_b1/Cargo.toml",
+            "[package]\nname = \"up_b1\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\ngate_b = { path = \"../gate_b\" }\n",
+        )
+        .file("up_b1/src/lib.rs", "")
+        .file(
+            "up_b2/Cargo.toml",
+            "[package]\nname = \"up_b2\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\nup_b1 = { path = \"../up_b1\" }\n",
+        )
+        .file("up_b2/src/lib.rs", "")
+    });
+    let repo = git2::Repository::open(p.root()).unwrap();
+    let wt = paths::root().join("env-wt");
+    repo.worktree("env-wt", &wt, Some(&git2::WorktreeAddOptions::new()))
+        .unwrap();
+
+    let log_a = paths::root().join("env-a.log");
+    let log_b = paths::root().join("env-b.log");
+    let spawn = |cwd: &std::path::Path, args: &str, tag: &str, log: &std::path::Path| {
+        let mut cmd = fork_cargo(&p, args).cwd(cwd).build_command();
+        cmd.env("APP_TAG", tag)
+            .env("ENV_BARRIER", &barrier)
+            .env("CARGO_LOG", "cargo::compiler::locking=trace")
+            .env("CARGO_LOCK_REUSE_TIMEOUT_MS", "30000")
+            .stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(log).unwrap());
+        cmd.spawn().unwrap()
+    };
+
+    // With `-j1`, `gate_a`/`gate_b` (higher reverse-dep count via `up_*2`) run
+    // BEFORE `app`, so both Cargos deterministically meet at the barrier after
+    // planning `app` as dirty and then contend on `app`'s shared unit.
+    let mut children = [
+        spawn(p.root().as_path(), "build -j1 -p up_a2 -p app", "alpha", &log_a),
+        spawn(&wt, "build -j1 -p up_b2 -p app", "beta", &log_b),
+    ];
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[("alpha", log_a.clone()), ("beta", log_b.clone())]);
+    });
+
+    let combined_logs = format!(
+        "{}\n{}",
+        fs::read_to_string(&log_a).unwrap_or_default(),
+        fs::read_to_string(&log_b).unwrap_or_default(),
+    );
+    assert!(
+        combined_logs.contains("environment variable mismatch"),
+        "expected env-mismatch rejection on shared `app` unit:\n{combined_logs}"
+    );
+    let out_a = std::process::Command::new(p.root().join("target/debug/app"))
+        .output()
+        .unwrap();
+    let out_b = std::process::Command::new(wt.join("target/debug/app"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out_a.stdout).trim(), "alpha");
+    assert_eq!(String::from_utf8_lossy(&out_b.stdout).trim(), "beta");
+}
+
+/// Two projects concurrently depending on the same registry crate with a
+/// `build.rs` in `shared-deps/` must execute the build script exclusively (never
+/// concurrently), reuse its output and synced fingerprint, propagate the synced
+/// fingerprint cleanly to downstream crates (zero recompile on next build for
+/// BOTH projects), and still re-run when a `rerun-if-env-changed` var changes.
+/// Deterministic gate crates ensure both Cargos have planned `scripted`'s
+/// `RunCustomBuild` as dirty before either enters it.
+#[cargo_test]
+fn shared_build_script_runs_exclusively_and_reuses_output() {
+    let state_dir = paths::root().join("script-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    Package::new("scripted", "1.0.0")
+        .file(
+            "build.rs",
+            r#"
+            use std::io::Write as _;
+            use std::path::PathBuf;
+            fn main() {
+                println!("cargo:rerun-if-env-changed=SCRIPT_MODE");
+                let dir = PathBuf::from(std::env::var_os("SCRIPT_STATE_DIR").unwrap());
+                let guard = dir.join("running");
+                // Fails immediately if two builds ever run this build script concurrently.
+                std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&guard)
+                    .expect("build script ran concurrently without exclusive lock");
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let mode = std::env::var("SCRIPT_MODE").unwrap_or_else(|_| "v1".into());
+                let mut log = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("runs.log"))
+                    .unwrap();
+                writeln!(log, "{mode}").unwrap();
+                std::fs::remove_file(&guard).unwrap();
+                println!("cargo:rustc-env=SCRIPT_VAL={mode}");
+            }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"pub fn val() -> &'static str { env!("SCRIPT_VAL") }"#,
+        )
+        .publish();
+
+    let make_app = |name: &str, mine: &str, other: &str| {
+        let gate_rs = format!(
+            r#"
+            fn main() {{
+                let dir = std::path::PathBuf::from(std::env::var_os("SCRIPT_STATE_DIR").unwrap());
+                std::fs::write(dir.join("gate-{mine}.ready"), "").unwrap();
+                let start = std::time::Instant::now();
+                while !dir.join("gate-{other}.ready").exists() {{
+                    assert!(start.elapsed().as_secs() < 60, "script gate timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }}
+            }}
+            "#
+        );
+        project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                &format!(
+                    r#"
+                    [workspace]
+                    members = ["app", "gate", "up1", "up2"]
+                    resolver = "2"
+                    "#
+                ),
+            )
+            .file(
+                "app/Cargo.toml",
+                &format!(
+                    r#"
+                    [package]
+                    name = "{name}"
+                    version = "0.1.0"
+                    edition = "2015"
+
+                    [dependencies]
+                    scripted = "1.0"
+                    "#
+                ),
+            )
+            .file("app/src/main.rs", r#"fn main() { println!("{}", scripted::val()); }"#)
+            .file("gate/Cargo.toml", &basic_lib_manifest("gate"))
+            .file("gate/src/lib.rs", "")
+            .file("gate/build.rs", &gate_rs)
+            .file(
+                "up1/Cargo.toml",
+                "[package]\nname = \"up1\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\ngate = { path = \"../gate\" }\n",
+            )
+            .file("up1/src/lib.rs", "")
+            .file(
+                "up2/Cargo.toml",
+                "[package]\nname = \"up2\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\nup1 = { path = \"../up1\" }\n",
+            )
+            .file("up2/src/lib.rs", "")
+            .build()
+    };
+    let p1 = make_app("app1", "1", "2");
+    let p2 = make_app("app2", "2", "1");
+
+    fork_cargo(&p1, "fetch").run();
+    fork_cargo(&p2, "fetch").run();
+
+    let log1 = paths::root().join("script-app1.log");
+    let log2 = paths::root().join("script-app2.log");
+    let spawn = |p: &Project, app_name: &str, log: &std::path::Path| {
+        let mut cmd = fork_cargo(p, &format!("build -j1 -p up2 -p {app_name}")).build_command();
+        cmd.env("SCRIPT_STATE_DIR", &state_dir)
+            .env("SCRIPT_MODE", "v1")
+            .env("CARGO_LOG", "cargo::compiler::locking=trace")
+            .stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(log).unwrap());
+        cmd.spawn().unwrap()
+    };
+
+    let mut children = [
+        spawn(&p1, "app1", &log1),
+        spawn(&p2, "app2", &log2),
+    ];
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[("app1", log1.clone()), ("app2", log2.clone())]);
+    });
+
+    let out1 = std::process::Command::new(
+        p1.root()
+            .join(format!("target/debug/app1{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .output()
+    .unwrap();
+    let out2 = std::process::Command::new(
+        p2.root()
+            .join(format!("target/debug/app2{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .output()
+    .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "v1");
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "v1");
+    let runs = fs::read_to_string(state_dir.join("runs.log")).unwrap();
+    assert_eq!(
+        runs.lines().count(),
+        1,
+        "shared build script should run exactly once and be reused: {runs:?}"
+    );
+    let combined_logs = format!(
+        "{}\n{}",
+        fs::read_to_string(&log1).unwrap_or_default(),
+        fs::read_to_string(&log2).unwrap_or_default(),
+    );
+    let scripted_build_dir = paths::cargo_home().join("targets/shared-deps/debug/build/scripted");
+    let script_run_unit = fs::read_dir(&scripted_build_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|d| d.join("build/script/out").is_dir())
+        .expect("expected RunCustomBuild unit dir for scripted");
+    let script_lock_str = script_run_unit.join(".lock").display().to_string();
+    assert!(
+        combined_logs.contains(&format!("reusing {script_lock_str}")),
+        "expected RunCustomBuild unit `{script_lock_str}` to hit SharedReuse in trace logs:\n{combined_logs}"
+    );
+
+    // Re-running BOTH `p1` and `p2` with the same env must not recompile
+    // anything, guaranteeing whichever project reused the build script synced
+    // its local fingerprint cleanly to downstream crates.
+    for (p, app_name) in [(&p1, "app1"), (&p2, "app2")] {
+        fork_cargo(p, &format!("run -p {app_name}"))
+            .env("SCRIPT_STATE_DIR", &state_dir)
+            .env("SCRIPT_MODE", "v1")
+            .with_stderr_does_not_contain("[COMPILING] [..]")
+            .with_stdout_data("v1\n")
+            .run();
+    }
+
+    // Changing the `rerun-if-env-changed` var must re-run the build script.
+    fork_cargo(&p2, "run -p app2")
+        .env("SCRIPT_STATE_DIR", &state_dir)
+        .env("SCRIPT_MODE", "v2")
+        .with_stdout_data("v2\n")
+        .run();
+    let runs_after = fs::read_to_string(state_dir.join("runs.log")).unwrap();
+    assert_eq!(runs_after.lines().collect::<Vec<_>>(), ["v1", "v2"]);
+}
+
+/// Queued test binaries in a multi-binary `cargo test` run survive BOTH:
+/// 1. concurrent `collect_superseded` + aggressive periodic GC after a `lib.rs` edit, and
+/// 2. concurrent same-unit rebuild after editing only `z_second.rs` (via immutable snapshot),
+/// and once the test finishes its leases are released so GC reclaims old units.
+#[cargo_test]
+fn test_execution_survives_concurrent_superseded_gc() {
+    let barrier = paths::root().join("test-gc-barrier");
+    fs::create_dir_all(&barrier).unwrap();
+    let p = git::new("ws", |p| {
+        p.file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["bar"]
+            resolver = "2"
+            "#,
+        )
+        .file("bar/Cargo.toml", &basic_lib_manifest("bar"))
+        .file("bar/src/lib.rs", "pub fn ver() -> u32 { 1 }\n")
+        .file(
+            "bar/tests/a_first.rs",
+            r#"
+            #[test]
+            fn first_waits_for_concurrent_gc() {
+                assert_eq!(bar::ver(), 1);
+                let dir = std::path::PathBuf::from(std::env::var_os("GC_BARRIER_DIR").unwrap());
+                std::fs::write(dir.join("t1_started"), "").unwrap();
+                let start = std::time::Instant::now();
+                while !dir.join("t1_continue").exists() {
+                    assert!(start.elapsed().as_secs() < 60, "barrier timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            "#,
+        )
+        .file(
+            "bar/tests/z_second.rs",
+            r#"
+            #[test]
+            fn second_survives_gc() {
+                assert_eq!(bar::ver(), 1);
+            }
+            "#,
+        )
+    });
+
+    let test_log = paths::root().join("test-run.log");
+    let mut cmd = fork_cargo(&p, "test -p bar --tests").build_command();
+    cmd.env("GC_BARRIER_DIR", &barrier)
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&test_log).unwrap());
+    let mut running_test = cmd.spawn().unwrap();
+
+    // Wait until `a_first` has started executing (meaning compile finished and
+    // BuildRunner released checkout/unit locks; only runtime leases + snapshot remain).
+    cargo_test_support::retry(600, || {
+        assert!(
+            running_test.try_wait().unwrap().is_none(),
+            "cargo test exited before barrier"
+        );
+        barrier.join("t1_started").exists().then_some(())
+    });
+
+    let targets = paths::cargo_home().join("targets");
+    let ws_build_dir = fs::read_dir(&targets)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|d| d.file_name().unwrap().to_str().unwrap().starts_with("ws-"))
+        .unwrap();
+    let bar_build = ws_build_dir.join("debug/build/bar");
+    let old_units: Vec<PathBuf> = fs::read_dir(&bar_build)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    assert!(!old_units.is_empty(), "expected compiled bar unit dirs");
+
+    // Plant an unprotected stale sibling unit as a GC control to prove GC runs.
+    let control_stale = bar_build.join("0000000000000000");
+    fs::create_dir_all(&control_stale).unwrap();
+    fs::write(control_stale.join("payload"), "stale").unwrap();
+    let stale_time = filetime::FileTime::from_unix_time(
+        filetime::FileTime::now().unix_seconds() - 2 * 24 * 3600,
+        0,
+    );
+    fs::write(control_stale.join(".cargo-last-use"), "").unwrap();
+    filetime::set_file_mtime(control_stale.join(".cargo-last-use"), stale_time).unwrap();
+
+    // 1) Edit `bar/src/lib.rs` (changing unit_id) and trigger aggressive GC.
+    fs::write(p.root().join("bar/src/lib.rs"), "pub fn ver() -> u32 { 2 }\n").unwrap();
+    fork_cargo(&p, "test -p bar --tests --no-run")
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .env("CARGO_BUILD_GC_MAX_UNUSED", "0 seconds")
+        .env("CARGO_BUILD_GC_MAX_SIZE", "0")
+        .run();
+
+    assert!(
+        !control_stale.exists(),
+        "control stale unit should have been reclaimed by concurrent GC"
+    );
+    for unit_dir in &old_units {
+        assert!(
+            unit_dir.exists(),
+            "protected test/lib unit {} must survive concurrent GC",
+            unit_dir.display()
+        );
+    }
+
+    // Release `a_first` so `cargo test` proceeds to execute the original `z_second`.
+    fs::write(barrier.join("t1_continue"), "").unwrap();
+    let mut children = [running_test];
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[("running_test", test_log.clone())]);
+    });
+
+    // Once the original `cargo test` exits and releases its leases, subsequent
+    // GC must reclaim the old `bar` units cleanly.
+    fork_cargo(&p, "build -p bar")
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .env("CARGO_BUILD_GC_MAX_UNUSED", "0 seconds")
+        .env("CARGO_BUILD_GC_MAX_SIZE", "0")
+        .run();
+    assert!(
+        old_units.iter().any(|u| !u.exists()),
+        "old test units should become reclaimable once cargo test releases its leases"
+    );
+}
+
+/// Editing ONLY `z_second.rs` (keeping `lib.rs` untouched so `z_second` keeps
+/// the exact same unit_id directory and overwrites the binary on disk in place)
+/// must not corrupt or overwrite the queued `z_second` binary of an already
+/// running `cargo test`, because `cargo test` executes from an immutable
+/// hardlink snapshot. Also verifies `--no-run -v` never displays snapshot paths.
+#[cargo_test]
+fn test_execution_survives_same_unit_overwrite_via_snapshot() {
+    let barrier = paths::root().join("snap-overwrite-barrier");
+    fs::create_dir_all(&barrier).unwrap();
+    let p = git::new("ws", |p| {
+        p.file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["bar"]
+            resolver = "2"
+            "#,
+        )
+        .file("bar/Cargo.toml", &basic_lib_manifest("bar"))
+        .file("bar/src/lib.rs", "pub fn ver() -> u32 { 1 }\n")
+        .file(
+            "bar/tests/a_first.rs",
+            r#"
+            #[test]
+            fn first_waits_for_overwrite() {
+                assert_eq!(bar::ver(), 1);
+                let dir = std::path::PathBuf::from(std::env::var_os("SNAP_BARRIER_DIR").unwrap());
+                std::fs::write(dir.join("t1_started"), "").unwrap();
+                let start = std::time::Instant::now();
+                while !dir.join("t1_continue").exists() {
+                    assert!(start.elapsed().as_secs() < 60, "barrier timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            "#,
+        )
+        .file(
+            "bar/tests/z_second.rs",
+            r#"
+            #[test]
+            fn second_runs_original_snapshot() {
+                assert_eq!(bar::ver(), 1);
+            }
+            "#,
+        )
+    });
+
+    // Verify `--no-run -v` never creates or displays `.cargo-test-run-` paths.
+    fork_cargo(&p, "test -p bar --tests --no-run -v")
+        .with_stderr_does_not_contain("[..].cargo-test-run-[..]")
+        .run();
+
+    let test_log = paths::root().join("snap-test-run.log");
+    let mut cmd = fork_cargo(&p, "test -p bar --tests").build_command();
+    cmd.env("SNAP_BARRIER_DIR", &barrier)
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&test_log).unwrap());
+    let mut running_test = cmd.spawn().unwrap();
+
+    cargo_test_support::retry(600, || {
+        assert!(
+            running_test.try_wait().unwrap().is_none(),
+            "cargo test exited before barrier"
+        );
+        barrier.join("t1_started").exists().then_some(())
+    });
+
+    // Locate the exact on-disk `z_second` executable inside `bar`'s unit dir.
+    let targets = paths::cargo_home().join("targets");
+    let ws_build_dir = fs::read_dir(&targets)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|d| d.file_name().unwrap().to_str().unwrap().starts_with("ws-"))
+        .unwrap();
+    let find_z_second_exe = || {
+        let mut found = Vec::new();
+        for unit in fs::read_dir(ws_build_dir.join("debug/build/bar"))
+            .unwrap()
+            .flatten()
+        {
+            let out_dir = unit.path().join("out");
+            if let Ok(entries) = fs::read_dir(&out_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = entry.file_name();
+                    let Some(s) = name.to_str() else { continue };
+                    if s.starts_with("z_second-")
+                        && !s.ends_with(".d")
+                        && path.is_file()
+                    {
+                        found.push(path);
+                    }
+                }
+            }
+        }
+        found
+    };
+    let before_exes = find_z_second_exe();
+    assert_eq!(before_exes.len(), 1, "{before_exes:?}");
+    let orig_exe = before_exes[0].clone();
+
+    // Edit ONLY `z_second.rs` (NOT `lib.rs`!) so the rebuild overwrites the
+    // EXACT SAME unit_id directory and executable path in place.
+    fs::write(
+        p.root().join("bar/tests/z_second.rs"),
+        r#"#[test] fn second_runs_original_snapshot() { panic!("overwritten on disk"); }"#,
+    )
+    .unwrap();
+    fork_cargo(&p, "test -p bar --test z_second --no-run").run();
+
+    // Prove the original on-disk executable path was actually overwritten with
+    // the panicking version.
+    let after_exes = find_z_second_exe();
+    assert_eq!(after_exes, vec![orig_exe.clone()]);
+    let overwritten_status = std::process::Command::new(&orig_exe)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(
+        !overwritten_status.success(),
+        "expected overwritten on-disk z_second binary to fail"
+    );
+
+    // Release `a_first`: the original `cargo test` must still pass `z_second`
+    // by executing its immutable hardlink snapshot.
+    fs::write(barrier.join("t1_continue"), "").unwrap();
+    let mut children = [running_test];
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[("running_test", test_log.clone())]);
+    });
+}

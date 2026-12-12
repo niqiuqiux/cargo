@@ -392,6 +392,7 @@ use std::hash::{self, Hash, Hasher};
 use std::io::{self};
 use std::ops::Not;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -405,9 +406,11 @@ use serde::ser;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
-use crate::compiler::shared_units::Reuse;
+use crate::compiler::locking::{ReuseStatus, UnitAccess};
+use crate::compiler::shared_units::{MarkerStatus, Reuse};
 use crate::compiler::unit_graph::UnitDep;
 use crate::context::FingerprintMethod;
+use cargo_util_config::Env;
 use crate::util;
 use crate::util::errors::CargoResult;
 use crate::util::interning::InternedString;
@@ -457,14 +460,20 @@ enum FingerprintComparison {
 /// transitively propagate throughout the dependency graph, it only forces this
 /// one unit which is very unlikely to be what you want unless you're
 /// exclusively talking about top-level units.
+/// Snapshot of direct dependency build nonces captured immediately before a
+/// unit executes and verified unchanged when committing its fingerprint.
+pub type CapturedDepGens = Arc<Mutex<Option<Vec<(PathBuf, String)>>>>;
+
 #[tracing::instrument(
-    skip(build_runner, unit),
+    skip(build_runner, unit, access, captured_dep_gens),
     fields(package_id = %unit.pkg.package_id(), target = unit.target.name())
 )]
-pub fn prepare_target(
+pub fn prepare_target_with_access(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
     force: bool,
+    access: Option<Arc<Mutex<UnitAccess>>>,
+    captured_dep_gens: Option<CapturedDepGens>,
 ) -> CargoResult<Job> {
     let bcx = build_runner.bcx;
     let loc = build_runner.files().fingerprint_file_path(unit, "");
@@ -560,41 +569,92 @@ pub fn prepare_target(
         paths::write(&loc, b"")?;
     }
 
+    let dep_timestamps_for_commit = collect_dep_timestamp_files(build_runner, unit);
+    let captured_for_commit = captured_dep_gens;
     let write_fingerprint = if unit.mode.is_run_custom_build() {
         // For build scripts the `local` field of the fingerprint may change
         // while we're executing it. For example it could be in the legacy
         // "consider everything a dependency mode" and then we switch to "deps
-        // are explicitly specified" mode.
+        // are explicitly specified" mode, or vice versa.
         //
-        // To handle this movement we need to regenerate the `local` field of a
-        // build script's fingerprint after it's executed. We do this by
-        // using the `build_script_local_fingerprints` function which returns a
-        // thunk we can invoke on a foreign thread to calculate this.
+        // Precompute the package fingerprint fallback on the main thread and
+        // preserve any error so reverting from `rerun-if-*` back to no
+        // directives never commits a stale `local` fingerprint silently.
         let build_script_outputs = Arc::clone(&build_runner.build_script_outputs);
         let metadata = build_runner.get_run_build_script_metadata(unit);
-        let (gen_local, _overridden) = build_script_local_fingerprints(build_runner, unit)?;
+        let (gen_local, overridden) = build_script_local_fingerprints(build_runner, unit)?;
+        let pkg_fp_fallback: Option<Result<String, String>> = if overridden {
+            None
+        } else {
+            Some(pkg_fingerprint(build_runner.bcx, &unit.pkg).map_err(|e| format!("{e:#}")))
+        };
         let output_path = build_runner.build_explicit_deps[unit]
             .build_script_output
             .clone();
         Work::new(move |_| {
+            if access
+                .as_ref()
+                .is_some_and(|a| *a.lock().unwrap() == UnitAccess::SharedReuse)
+            {
+                // Output and fingerprint on disk were produced by another Cargo
+                // and already verified under our shared lock; never write under
+                // a shared lock.
+                return Ok(());
+            }
             let outputs = build_script_outputs.lock().unwrap();
             let output = outputs
                 .get(metadata)
                 .expect("output must exist after running");
             let deps = BuildDeps::new(&output_path, Some(output));
 
-            // FIXME: it's basically buggy that we pass `None` to `call_box`
-            // here. See documentation on `build_script_local_fingerprints`
-            // below for more information. Despite this just try to proceed and
-            // hobble along if it happens to return `Some`.
-            if let Some(new_local) = (gen_local)(&deps, None)? {
-                *fingerprint.local.lock().unwrap() = new_local;
+            let new_local = match &pkg_fp_fallback {
+                Some(res) => {
+                    let f = || res.clone().map_err(anyhow::Error::msg);
+                    (gen_local)(&deps, Some(&f))?
+                }
+                None => (gen_local)(&deps, None)?,
+            };
+            match new_local {
+                Some(new_local) => {
+                    *fingerprint.local.lock().unwrap() = new_local;
+                    fingerprint.clear_memoized();
+                }
+                None if !overridden => {
+                    return Err(internal(
+                        "failed to compute new local fingerprint for non-overridden build script",
+                    ));
+                }
+                None => {}
             }
 
-            write_fingerprint(&loc, &fingerprint)
+            let captured = captured_for_commit
+                .as_ref()
+                .and_then(|c| c.lock().unwrap().clone());
+            write_fingerprint(
+                &loc,
+                &fingerprint,
+                &dep_timestamps_for_commit,
+                captured.as_deref(),
+            )
         })
     } else {
-        Work::new(move |_| write_fingerprint(&loc, &fingerprint))
+        Work::new(move |_| {
+            if access
+                .as_ref()
+                .is_some_and(|a| *a.lock().unwrap() == UnitAccess::SharedReuse)
+            {
+                return Ok(());
+            }
+            let captured = captured_for_commit
+                .as_ref()
+                .and_then(|c| c.lock().unwrap().clone());
+            write_fingerprint(
+                &loc,
+                &fingerprint,
+                &dep_timestamps_for_commit,
+                captured.as_deref(),
+            )
+        })
     };
 
     Ok(Job::new_dirty(write_fingerprint, dirty_reason))
@@ -814,7 +874,7 @@ impl<'de> Deserialize<'de> for DepFingerprint {
 /// when the filesystem contains stale information (based on mtime currently).
 /// The paths here don't change much between compilations but they're used as
 /// inputs when we probe the filesystem looking at information.
-#[derive(Debug, Serialize, Deserialize, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
 enum LocalFingerprint {
     /// This is a precalculated fingerprint which has an opaque string we just
     /// hash as usual. This variant is primarily used for rustdoc where we
@@ -924,6 +984,22 @@ impl LocalFingerprint {
             env::var(key).ok()
         };
         LocalFingerprint::RerunIfEnvChanged { var, val }
+    }
+
+    fn from_env_snapshot(
+        key: &str,
+        env_config: &Arc<HashMap<String, OsString>>,
+        env_snapshot: &Env,
+    ) -> LocalFingerprint {
+        let val = if let Some(val) = env_config.get(key) {
+            val.to_str().map(ToOwned::to_owned)
+        } else {
+            env_snapshot.get_env(key).ok().map(ToOwned::to_owned)
+        };
+        LocalFingerprint::RerunIfEnvChanged {
+            var: key.to_owned(),
+            val,
+        }
     }
 
     /// Checks dynamically at runtime if this `LocalFingerprint` has a stale
@@ -1254,6 +1330,32 @@ impl Fingerprint {
         DirtyReason::NothingObvious
     }
 
+    /// Whether all non-`local` inputs (rustc, features, target, profile,
+    /// rustflags, config, compile_kind, path, and dependency hashes) match
+    /// `old`. Used when validating concurrent reuse of a `RunCustomBuild` unit
+    /// whose `local` entries are populated from its output.
+    fn matches_non_local(&self, old: &Fingerprint) -> bool {
+        if self.rustc != old.rustc
+            || self.features != old.features
+            || self.declared_features != old.declared_features
+            || self.target != old.target
+            || self.path != old.path
+            || self.profile != old.profile
+            || self.rustflags != old.rustflags
+            || self.config != old.config
+            || self.compile_kind != old.compile_kind
+            || self.deps.len() != old.deps.len()
+        {
+            return false;
+        }
+        self.deps.iter().zip(old.deps.iter()).all(|(a, b)| {
+            a.pkg_id == b.pkg_id
+                && a.name == b.name
+                && a.public == b.public
+                && a.fingerprint.hash_u64() == b.fingerprint.hash_u64()
+        })
+    }
+
     /// Dynamically inspect the local filesystem to update the `fs_status` field
     /// of this `Fingerprint`.
     ///
@@ -1569,6 +1671,23 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
                 shared_files,
                 &timestamp_file,
             )?;
+            if fingerprint.fs_status.up_to_date()
+                && !crate::workspace::features::is_fork_defaults_disabled()
+                && !fingerprint.outputs.is_empty()
+            {
+                let loc = build_runner.files().fingerprint_file_path(unit, "");
+                let dep_timestamps = collect_dep_timestamp_files(build_runner, unit);
+                if !dep_timestamps.is_empty()
+                    && !dep_gens_match(&dep_gens_path(&loc), &dep_timestamps)
+                {
+                    debug!(
+                        "dependency build generation changed for {} ({})",
+                        unit.pkg.name(),
+                        loc.display()
+                    );
+                    fingerprint.fs_status = FsStatus::Stale;
+                }
+            }
         }
     }
 
@@ -2007,10 +2126,262 @@ pub fn clear_fingerprint(loc: &Path) -> CargoResult<()> {
     Ok(())
 }
 
+/// Writes a unique per-invocation nonce into `timestamp` and returns the
+/// resulting filesystem mtime. Distinguishes genuinely rebuilt units from
+/// stale pre-existing ones even on coarse-granularity filesystems.
+pub fn stamp_invocation_time(timestamp: &Path) -> CargoResult<FileTime> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let body = format!(
+        "This file has an mtime of when this was started.\n{}:{}:{}\n",
+        std::process::id(),
+        nanos,
+        seq
+    );
+    paths::write(timestamp, body)?;
+    let ft = paths::mtime(timestamp)?;
+    tracing::debug!("invocation time for {:?} is {}", timestamp, ft);
+    Ok(ft)
+}
+
+fn dep_gens_path(loc: &Path) -> PathBuf {
+    loc.with_extension("dep-gens")
+}
+
+fn read_build_nonce(timestamp_file: &Path) -> Option<String> {
+    let text = fs::read_to_string(timestamp_file).ok()?;
+    if let Some(nonce) = text.lines().nth(1).filter(|s| !s.is_empty()) {
+        return Some(nonce.to_owned());
+    }
+    let mtime = paths::mtime(timestamp_file).ok()?;
+    Some(format!("mtime:{}:{}", mtime.unix_seconds(), mtime.nanoseconds()))
+}
+
+/// Captures the current build nonces of all direct dependencies into `slot`
+/// right before a unit executes.
+pub fn capture_dep_gens_into(
+    dep_timestamps: &[PathBuf],
+    slot: &CapturedDepGens,
+) -> CargoResult<()> {
+    if dep_timestamps.is_empty() || crate::workspace::features::is_fork_defaults_disabled() {
+        return Ok(());
+    }
+    *slot.lock().unwrap() = Some(snapshot_dep_gens(dep_timestamps)?);
+    Ok(())
+}
+
+/// Returns the deduplicated direct dependency timestamp files and expected
+/// outputs of `unit` for pre-exec generation capture and post-downgrade
+/// verification.
+pub fn unit_commit_guards(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let dep_timestamps = collect_dep_timestamp_files(build_runner, unit);
+    let expected_outputs = build_runner
+        .fingerprints
+        .get(unit)
+        .map(|fp| fp.outputs.clone())
+        .unwrap_or_default();
+    (dep_timestamps, expected_outputs)
+}
+
+fn snapshot_dep_gens(dep_timestamps: &[PathBuf]) -> CargoResult<Vec<(PathBuf, String)>> {
+    let mut snap = Vec::with_capacity(dep_timestamps.len());
+    for dep_ts in dep_timestamps {
+        let Some(nonce) = read_build_nonce(dep_ts) else {
+            anyhow::bail!(
+                "missing dependency timestamp `{}` while capturing build generations",
+                dep_ts.display()
+            );
+        };
+        snap.push((dep_ts.clone(), nonce));
+    }
+    Ok(snap)
+}
+
+fn write_dep_gens(
+    loc: &Path,
+    dep_timestamps: &[PathBuf],
+    captured: Option<&[(PathBuf, String)]>,
+) -> CargoResult<()> {
+    if dep_timestamps.is_empty() || crate::workspace::features::is_fork_defaults_disabled() {
+        return Ok(());
+    }
+    let current = snapshot_dep_gens(dep_timestamps)?;
+    if let Some(captured) = captured {
+        if captured != current.as_slice() {
+            anyhow::bail!(
+                "dependency build generation changed while compiling `{}`; refusing to commit stale fingerprint",
+                loc.display()
+            );
+        }
+    }
+    let mut lines = String::new();
+    for (dep_ts, nonce) in &current {
+        lines.push_str(&format!("{}\t{nonce}\n", dep_ts.display()));
+    }
+    paths::write_atomic(&dep_gens_path(loc), lines.as_bytes())?;
+    Ok(())
+}
+
+/// Verifies that `<loc>.dep-gens` records the exact current build nonces of
+/// every direct dependency. Returns `false` if any dependency was rebuilt
+/// (even within the exact same filesystem timestamp tick in a separate Cargo
+/// invocation) or if the sidecar is missing/incomplete.
+fn dep_gens_match(dep_gens_file: &Path, dep_timestamps: &[PathBuf]) -> bool {
+    if dep_timestamps.is_empty() {
+        return true;
+    }
+    let Ok(text) = fs::read_to_string(dep_gens_file) else {
+        return false;
+    };
+    let mut recorded = HashMap::default();
+    for line in text.lines() {
+        let Some((path, nonce)) = line.split_once('\t') else {
+            return false;
+        };
+        recorded.insert(path, nonce);
+    }
+    if recorded.len() != dep_timestamps.len() {
+        return false;
+    }
+    for dep_ts in dep_timestamps {
+        let Some(current) = read_build_nonce(dep_ts) else {
+            return false;
+        };
+        let key = dep_ts.display().to_string();
+        if recorded.get(key.as_str()).copied() != Some(current.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_timestamp_state(path: &Path) -> Option<(FileTime, Vec<u8>)> {
+    let mtime = paths::mtime(path).ok()?;
+    let bytes = fs::read(path).ok()?;
+    Some((mtime, bytes))
+}
+
+fn collect_dep_timestamp_files(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Vec<PathBuf> {
+    if unit.mode.is_run_custom_build()
+        && build_runner
+            .fingerprints
+            .get(unit)
+            .is_some_and(|fp| fp.outputs.is_empty())
+    {
+        return Vec::new();
+    }
+    let mut dep_timestamps = Vec::new();
+    for dep in build_runner.unit_deps(unit) {
+        if dep.unit.mode.is_doc_test() {
+            continue;
+        }
+        // Match `JobQueue::enqueue` and `calculate_normal`: non-artifact binary
+        // and test dependencies are not compile-time dependencies of `unit`.
+        if (dep.unit.target.is_bin() || dep.unit.target.is_test())
+            && !dep.unit.artifact.is_true()
+            && !dep.unit.mode.is_doc_scrape()
+        {
+            continue;
+        }
+        // Overridden build scripts have no outputs and no timestamp file.
+        if build_runner
+            .fingerprints
+            .get(&dep.unit)
+            .is_some_and(|fp| fp.outputs.is_empty())
+        {
+            continue;
+        }
+        dep_timestamps.push(build_runner.files().timestamp_file(&dep.unit));
+    }
+    dep_timestamps.sort();
+    dep_timestamps.dedup();
+    dep_timestamps
+}
+
+fn verify_outputs_and_timestamps(
+    expected_outputs: &[PathBuf],
+    timestamp_file: &Path,
+    old_timestamp_state: Option<&(FileTime, Vec<u8>)>,
+    dep_gens_file: &Path,
+    dep_timestamps: &[PathBuf],
+) -> Option<ReuseStatus> {
+    if expected_outputs.is_empty() {
+        return None;
+    }
+    for output in expected_outputs {
+        if fs::metadata(output).is_err() {
+            return Some(ReuseStatus::NotReusable("missing output artifact"));
+        }
+    }
+    let Some((cur_mtime, cur_bytes)) = read_timestamp_state(timestamp_file) else {
+        return Some(ReuseStatus::NotReusable("missing unit timestamp"));
+    };
+    if let Some((old_mtime, old_bytes)) = old_timestamp_state {
+        if cur_mtime <= *old_mtime && cur_bytes == *old_bytes {
+            return Some(ReuseStatus::NotReusable(
+                "unit was not rebuilt since marked dirty",
+            ));
+        }
+    }
+    if !dep_timestamps.is_empty() && !dep_gens_match(dep_gens_file, dep_timestamps) {
+        return Some(ReuseStatus::NotReusable(
+            "dependency build generation mismatch",
+        ));
+    }
+    for dep_ts in dep_timestamps {
+        let Ok(dep_mtime) = paths::mtime(dep_ts) else {
+            return Some(ReuseStatus::NotReusable("missing dependency timestamp"));
+        };
+        if dep_mtime > cur_mtime {
+            return Some(ReuseStatus::NotReusable(
+                "dependency output is newer than unit",
+            ));
+        }
+    }
+    None
+}
+
+fn dep_info_env_matches(
+    env_entries: &[(String, Option<String>)],
+    manifest_env: &HashMap<String, String>,
+    env_config: &HashMap<String, OsString>,
+    cargo_exe: Option<&str>,
+    env_snapshot: &Env,
+) -> bool {
+    for (key, previous) in env_entries {
+        if let Some(value) = manifest_env.get(key.as_str()) {
+            if Some(value.as_str()) == previous.as_deref() {
+                continue;
+            }
+        }
+        let current = if key == CARGO_ENV {
+            match cargo_exe {
+                Some(exe) => Some(exe),
+                None => return false,
+            }
+        } else if let Some(value) = env_config.get(key) {
+            value.to_str()
+        } else {
+            env_snapshot.get_env(key).ok()
+        };
+        if current != previous.as_deref() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Returns a check, to run once the dependencies of `unit` are built, of
 /// whether another Cargo has built it into a shared build-dir with the same
 /// inputs since this one found it dirty: the fingerprint on disk is then the
-/// one this build would write.
+/// one this build would write, its outputs and timestamps are fresh relative
+/// to all dependencies, and its dep-info files/env vars match.
 ///
 /// Meaningful for registry/git units in the shared deps dir and for
 /// content-keyed workspace units (whose `.cargo-checkout` marker confirms they
@@ -2018,41 +2389,61 @@ pub fn clear_fingerprint(loc: &Path) -> CargoResult<()> {
 pub fn built_elsewhere(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
-) -> Option<impl Fn() -> bool + Send + Sync + 'static> {
+) -> Option<impl Fn() -> ReuseStatus + Send + Sync + 'static> {
     let loc = build_runner.files().fingerprint_file_path(unit, "");
+    let loc_json = loc.with_extension("json");
     let fingerprint = Arc::clone(build_runner.fingerprints.get(unit)?);
+    let env_config = Arc::clone(build_runner.bcx.gctx.env_config().ok()?);
+    let env_snapshot = Arc::clone(&build_runner.env_snapshot);
+    let manifest_env: HashMap<String, String> = unit
+        .pkg
+        .manifest()
+        .metadata()
+        .env_vars()
+        .map(|(k, v)| (k.to_owned(), v.into_owned()))
+        .collect();
+    let cargo_exe = build_runner
+        .bcx
+        .gctx
+        .cargo_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned));
+    let dep_info = build_runner.files().fingerprint_file_path(unit, "dep-");
+    let dep_info_method = fingerprint
+        .local
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|l| match l {
+            LocalFingerprint::CheckDepInfo { fingerprint, .. } => Some(*fingerprint),
+            _ => None,
+        });
+    let expected_outputs = fingerprint.outputs.clone();
+    let timestamp_file = build_runner.files().timestamp_file(unit);
+    let old_timestamp_state = read_timestamp_state(&timestamp_file);
+    let dep_gens_file = dep_gens_path(&loc);
+    let dep_timestamps = collect_dep_timestamp_files(build_runner, unit);
+    let pkg_root = unit.pkg.root().to_path_buf();
+    let build_root = build_root(build_runner, unit);
+    let ws_root = build_runner.bcx.ws.root().to_path_buf();
     let shared_workspace = build_runner.shared_units.as_ref().and_then(|s| {
         s.content(unit).map(|content| {
             (
                 build_runner.files().build_unit_dir(unit),
                 s.checkout().to_owned(),
                 Arc::clone(&content.files),
-                build_runner.files().fingerprint_file_path(unit, "dep-"),
-                unit.pkg.root().to_path_buf(),
-                build_root(build_runner, unit),
-                build_runner.bcx.ws.root().to_path_buf(),
             )
         })
     });
     Some(move || {
-        if let Some((unit_dir, checkout, own_files, dep_info, pkg_root, build_root, ws_root)) =
-            &shared_workspace
-        {
-            if !crate::compiler::shared_units::SharedUnits::marker_reusable(unit_dir, checkout) {
-                return false;
-            }
-            // Only reuse when every file rustc read is covered by the content
-            // hash; files outside `own_files` (e.g. `include_str!("../../...")`)
-            // can differ between concurrent worktrees.
-            match parse_dep_info(pkg_root, build_root, ws_root, dep_info) {
-                Ok(Some(info)) if info.files.keys().all(|f| own_files.contains(f)) => {}
-                _ => return false,
-            }
-        }
-        // Dependencies feed this fingerprint, so it is only final now.
+        // Check the on-disk fingerprint first so a unit that is still being
+        // built (empty/missing fingerprint) reports `NotReady` instead of
+        // prematurely tripping `NotReusable`.
         let expected = util::to_hex(fingerprint.hash_u64());
         match fs::read_to_string(&loc) {
-            Ok(on_disk) if !on_disk.is_empty() && on_disk == expected => true,
+            Ok(on_disk) if !on_disk.is_empty() && on_disk == expected => {}
+            Ok(on_disk) if on_disk.is_empty() => return ReuseStatus::NotReady,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ReuseStatus::NotReady,
             on_disk => {
                 // Logged with the lock waits it explains.
                 const TARGET: &str = "cargo::compiler::locking";
@@ -2062,19 +2453,238 @@ pub fn built_elsewhere(
                         "fingerprint of {} is {on_disk:?}, expected {expected}: \
                          on disk {}, expected {}",
                         loc.display(),
-                        fs::read_to_string(loc.with_extension("json")).unwrap_or_default(),
+                        fs::read_to_string(&loc_json).unwrap_or_default(),
                         serde_json::to_string(&*fingerprint).unwrap_or_default(),
                     );
                 }
-                false
+                return ReuseStatus::NotReusable("fingerprint mismatch");
             }
         }
+        let Ok(json) = fs::read_to_string(&loc_json) else {
+            return ReuseStatus::NotReady;
+        };
+        let Ok(old) = serde_json::from_str::<Fingerprint>(&json) else {
+            return ReuseStatus::NotReusable("invalid fingerprint json");
+        };
+        if util::to_hex(old.hash_u64()) != expected {
+            return ReuseStatus::NotReusable("fingerprint json mismatch");
+        }
+        if let Some(status) = verify_outputs_and_timestamps(
+            &expected_outputs,
+            &timestamp_file,
+            old_timestamp_state.as_ref(),
+            &dep_gens_file,
+            &dep_timestamps,
+        ) {
+            return status;
+        }
+        if let Some((unit_dir, checkout, own_files)) = &shared_workspace {
+            match crate::compiler::shared_units::SharedUnits::marker_status(unit_dir, checkout) {
+                MarkerStatus::Reusable => {}
+                MarkerStatus::Missing => return ReuseStatus::NotReady,
+                MarkerStatus::BoundToOtherCheckout => {
+                    return ReuseStatus::NotReusable("unit is bound to another checkout");
+                }
+                MarkerStatus::Unverified => {
+                    return ReuseStatus::NotReusable("unit is unverified");
+                }
+            }
+            if dep_info_method.is_some() {
+                // Only reuse when every file rustc read is covered by the content
+                // hash and all recorded env vars match this process.
+                match parse_dep_info(&pkg_root, &build_root, &ws_root, &dep_info) {
+                    Ok(Some(info)) => {
+                        if !info.files.keys().all(|f| own_files.contains(f)) {
+                            return ReuseStatus::NotReusable(
+                                "unit reads files outside its content hash",
+                            );
+                        }
+                        if !dep_info_env_matches(
+                            &info.env,
+                            &manifest_env,
+                            &env_config,
+                            cargo_exe.as_deref(),
+                            &env_snapshot,
+                        ) {
+                            return ReuseStatus::NotReusable("environment variable mismatch");
+                        }
+                    }
+                    Ok(None) => return ReuseStatus::NotReusable("missing dep-info"),
+                    Err(_) => return ReuseStatus::NotReusable("unreadable dep-info"),
+                }
+            }
+        } else if let Some(method) = dep_info_method {
+            // Shared registry/git units with CheckDepInfo MUST have readable
+            // dep-info, matching compile-time env vars, AND fresh file inputs
+            // (including generated or external `include_str!` files).
+            match parse_dep_info(&pkg_root, &build_root, &ws_root, &dep_info) {
+                Ok(Some(info)) => {
+                    if !dep_info_env_matches(
+                        &info.env,
+                        &manifest_env,
+                        &env_config,
+                        cargo_exe.as_deref(),
+                        &env_snapshot,
+                    ) {
+                        return ReuseStatus::NotReusable("environment variable mismatch");
+                    }
+                    let mut mtime_cache = HashMap::default();
+                    let mut checksum_cache = HashMap::default();
+                    let stale = match method {
+                        FingerprintMethod::Content => find_stale_file(
+                            &mut mtime_cache,
+                            &mut checksum_cache,
+                            &dep_info,
+                            info.files.iter().map(|(file, checksum)| (file, *checksum)),
+                            method,
+                        ),
+                        FingerprintMethod::Mtime => find_stale_file(
+                            &mut mtime_cache,
+                            &mut checksum_cache,
+                            &dep_info,
+                            info.files.into_keys().map(|p| (p, None)),
+                            method,
+                        ),
+                    };
+                    if stale.is_some() {
+                        return ReuseStatus::NotReusable("dep-info file dependency is stale");
+                    }
+                }
+                Ok(None) => return ReuseStatus::NotReusable("missing dep-info"),
+                Err(_) => return ReuseStatus::NotReusable("unreadable dep-info"),
+            }
+        }
+        ReuseStatus::Reusable
     })
+}
+
+/// Returns a reuse checker and local-fingerprint sync callback for a dirty
+/// `RunCustomBuild` unit in `shared-deps/`.
+///
+/// Unlike normal rustc units, a build script's `local` fingerprint entries
+/// (`rerun-if-changed` and `rerun-if-env-changed`) are only discovered after
+/// the script runs. When another Cargo finished running it into `shared-deps/`,
+/// this validates the serialized `<loc>.json`, outputs/timestamps relative to
+/// dependencies, non-local inputs, and dynamic env/file dependencies, and
+/// `sync_local` copies the verified `local` entries into our in-memory
+/// `Fingerprint` so downstream crates see the exact same dependency hash.
+pub fn custom_build_built_elsewhere(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    output_file: PathBuf,
+    root_output_file: PathBuf,
+) -> Option<(
+    Arc<dyn Fn() -> ReuseStatus + Send + Sync>,
+    Arc<dyn Fn() + Send + Sync>,
+)> {
+    let loc = build_runner.files().fingerprint_file_path(unit, "");
+    let loc_json = loc.with_extension("json");
+    let fingerprint = Arc::clone(build_runner.fingerprints.get(unit)?);
+    let env_config = Arc::clone(build_runner.bcx.gctx.env_config().ok()?);
+    let env_snapshot = Arc::clone(&build_runner.env_snapshot);
+    let expected_outputs = fingerprint.outputs.clone();
+    let timestamp_file = build_runner.files().timestamp_file(unit);
+    let old_timestamp_state = read_timestamp_state(&timestamp_file);
+    let dep_gens_file = dep_gens_path(&loc);
+    let dep_timestamps = collect_dep_timestamp_files(build_runner, unit);
+    let precalculated_fallback = pkg_fingerprint(build_runner.bcx, &unit.pkg).ok();
+    let pkg_root = unit.pkg.root().to_path_buf();
+    let b_root = build_root(build_runner, unit);
+    let reused_local: Arc<Mutex<Option<Vec<LocalFingerprint>>>> = Arc::new(Mutex::new(None));
+
+    let fp_for_check = Arc::clone(&fingerprint);
+    let reused_for_check = Arc::clone(&reused_local);
+    let check: Arc<dyn Fn() -> ReuseStatus + Send + Sync> = Arc::new(move || {
+        let on_disk = match fs::read_to_string(&loc) {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => return ReuseStatus::NotReady,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ReuseStatus::NotReady,
+            Err(_) => return ReuseStatus::NotReusable("unreadable build script fingerprint"),
+        };
+        if !loc_json.is_file() || !output_file.is_file() || !root_output_file.is_file() {
+            return ReuseStatus::NotReady;
+        }
+        let Ok(json) = fs::read_to_string(&loc_json) else {
+            return ReuseStatus::NotReady;
+        };
+        let Ok(old) = serde_json::from_str::<Fingerprint>(&json) else {
+            return ReuseStatus::NotReusable("invalid build script fingerprint json");
+        };
+        if util::to_hex(old.hash_u64()) != on_disk {
+            return ReuseStatus::NotReusable("build script fingerprint mismatch");
+        }
+        if !fp_for_check.matches_non_local(&old) {
+            return ReuseStatus::NotReusable("build script inputs mismatch");
+        }
+        if let Some(status) = verify_outputs_and_timestamps(
+            &expected_outputs,
+            &timestamp_file,
+            old_timestamp_state.as_ref(),
+            &dep_gens_file,
+            &dep_timestamps,
+        ) {
+            return status;
+        }
+        let old_local = old.local.lock().unwrap().clone();
+        let my_local = fp_for_check.local.lock().unwrap();
+        let mut mtime_cache = HashMap::default();
+        let mut checksum_cache = HashMap::default();
+        for item in &old_local {
+            match item {
+                LocalFingerprint::RerunIfEnvChanged { var, .. } => {
+                    if LocalFingerprint::from_env_snapshot(var, &env_config, &env_snapshot) != *item
+                    {
+                        return ReuseStatus::NotReusable("build script env mismatch");
+                    }
+                }
+                LocalFingerprint::RerunIfChanged { output, paths } => {
+                    let stale = find_stale_file(
+                        &mut mtime_cache,
+                        &mut checksum_cache,
+                        &b_root.join(output),
+                        paths.iter().map(|p| (pkg_root.join(p), None)),
+                        FingerprintMethod::Mtime,
+                    );
+                    if stale.is_some() {
+                        return ReuseStatus::NotReusable("build script rerun-if-changed stale");
+                    }
+                }
+                LocalFingerprint::Precalculated(s) => {
+                    let matches_self = my_local.iter().any(|l| l == item)
+                        || precalculated_fallback.as_deref() == Some(s.as_str());
+                    if !matches_self {
+                        return ReuseStatus::NotReusable(
+                            "build script precalculated fingerprint mismatch",
+                        );
+                    }
+                }
+                LocalFingerprint::CheckDepInfo { .. } => {
+                    return ReuseStatus::NotReusable("unexpected dep-info on build script");
+                }
+            }
+        }
+        *reused_for_check.lock().unwrap() = Some(old_local);
+        ReuseStatus::Reusable
+    });
+
+    let sync_local: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if let Some(local) = reused_local.lock().unwrap().clone() {
+            *fingerprint.local.lock().unwrap() = local;
+            fingerprint.clear_memoized();
+        }
+    });
+
+    Some((check, sync_local))
 }
 
 /// Writes the short fingerprint hash value to `<loc>`
 /// and logs detailed JSON information to `<loc>.json`.
-fn write_fingerprint(loc: &Path, fingerprint: &Fingerprint) -> CargoResult<()> {
+fn write_fingerprint(
+    loc: &Path,
+    fingerprint: &Fingerprint,
+    dep_timestamps: &[PathBuf],
+    captured_dep_gens: Option<&[(PathBuf, String)]>,
+) -> CargoResult<()> {
     debug_assert_ne!(fingerprint.rustc, 0);
     // fingerprint::new().rustc == 0, make sure it doesn't make it to the file system.
     // This is mostly so outside tools can reliably find out what rust version this file is for,
@@ -2087,18 +2697,23 @@ fn write_fingerprint(loc: &Path, fingerprint: &Fingerprint) -> CargoResult<()> {
     // truncating `loc` under a shared lock while another Cargo reads it.
     if fs::read_to_string(loc).ok().as_deref() == Some(hex.as_str())
         && loc.with_extension("json").is_file()
+        && dep_gens_match(&dep_gens_path(loc), dep_timestamps)
     {
         return Ok(());
     }
     debug!("write fingerprint ({:x}) : {}", hash, loc.display());
-    paths::write(loc, hex.as_bytes())?;
 
     let json = serde_json::to_string(fingerprint).unwrap();
     if cfg!(debug_assertions) {
         let f: Fingerprint = serde_json::from_str(&json).unwrap();
         assert_eq!(f.hash_u64(), hash);
     }
-    paths::write(&loc.with_extension("json"), json.as_bytes())?;
+    // Publish `<loc>.dep-gens` and `<loc>.json` atomically BEFORE `<loc>` so
+    // the short hash file serves as the single atomic commit marker and readers
+    // never see a valid `<loc>` without matching metadata and dep generations.
+    write_dep_gens(loc, dep_timestamps, captured_dep_gens)?;
+    paths::write_atomic(&loc.with_extension("json"), json.as_bytes())?;
+    paths::write_atomic(loc, hex.as_bytes())?;
     Ok(())
 }
 

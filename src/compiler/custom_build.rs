@@ -31,6 +31,7 @@
 //! [`CompileMode::RunCustomBuild`]: crate::compiler::CompileMode::RunCustomBuild
 //! [instructions]: https://doc.rust-lang.org/cargo/reference/build-scripts.html#outputs-of-the-build-script
 
+use super::locking::{ReuseStatus, UnitAccess};
 use super::{BuildRunner, Job, Unit, Work, fingerprint, get_dynamic_search_path};
 use crate::compiler::CompileMode;
 use crate::compiler::artifact;
@@ -277,9 +278,22 @@ impl LinkArgTarget {
     }
 }
 
-/// Prepares a `Work` that executes the target as a custom build script.
+/// Shared reuse hook returned by [`prepare_with_reuse`] for dirty
+/// `RunCustomBuild` units in `shared-deps/`.
+pub type CustomBuildReuseHook = (
+    Arc<Mutex<UnitAccess>>,
+    Arc<dyn Fn() -> ReuseStatus + Send + Sync>,
+);
+
+/// Prepares a `Work` that executes the target as a custom build script,
+/// optionally wiring concurrent shared-deps reuse under fine-grained locking.
 #[tracing::instrument(skip_all)]
-pub fn prepare(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Job> {
+pub fn prepare_with_reuse(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    enable_shared_reuse: bool,
+    captured_dep_gens: Option<fingerprint::CapturedDepGens>,
+) -> CargoResult<(Job, Option<CustomBuildReuseHook>)> {
     let metadata = build_runner.get_run_build_script_metadata(unit);
     if build_runner
         .build_script_outputs
@@ -288,9 +302,28 @@ pub fn prepare(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
         .contains_key(metadata)
     {
         // The output is already set, thus the build script is overridden.
-        fingerprint::prepare_target(build_runner, unit, false)
+        // Still wire non-blocking bounded lock_or_reuse for shared-deps
+        // overrides so they never fall back to blocking ABBA locks.
+        let access = enable_shared_reuse.then(|| Arc::new(Mutex::new(UnitAccess::Pending)));
+        let job = fingerprint::prepare_target_with_access(
+            build_runner,
+            unit,
+            false,
+            access.clone(),
+            captured_dep_gens,
+        )?;
+        let reuse_hook = if job.freshness().is_dirty() {
+            access.and_then(|access| {
+                let check_reuse: Arc<dyn Fn() -> ReuseStatus + Send + Sync> =
+                    Arc::new(fingerprint::built_elsewhere(build_runner, unit)?);
+                Some((access, check_reuse))
+            })
+        } else {
+            None
+        };
+        Ok((job, reuse_hook))
     } else {
-        build_work(build_runner, unit)
+        build_work(build_runner, unit, enable_shared_reuse, captured_dep_gens)
     }
 }
 
@@ -329,7 +362,12 @@ fn emit_build_output(
 /// * Create the output dir (`OUT_DIR`) for the build script output.
 /// * Determine if the build script needs a re-run.
 /// * Run the build script and store its output.
-fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Job> {
+fn build_work(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    enable_shared_reuse: bool,
+    captured_dep_gens: Option<fingerprint::CapturedDepGens>,
+) -> CargoResult<(Job, Option<CustomBuildReuseHook>)> {
     assert!(unit.mode.is_run_custom_build());
     let bcx = &build_runner.bcx;
     let dependencies = build_runner.unit_deps(unit);
@@ -497,6 +535,8 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     let build_script_outputs = Arc::clone(&build_runner.build_script_outputs);
     let id = unit.pkg.package_id();
     let run_files = BuildScriptRunFiles::for_unit(build_runner, unit);
+    let reuse_stdout = run_files.stdout.clone();
+    let reuse_root_output = run_files.root_output.clone();
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let host_target_root = build_runner.files().host_dest().map(|v| v.to_path_buf());
     let all = (
@@ -505,6 +545,15 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
         pkg_descr.clone(),
         Arc::clone(&build_script_outputs),
         run_files.stdout.clone(),
+        script_out_dir.clone(),
+    );
+    let all_reuse = (
+        id,
+        library_name.clone(),
+        pkg_descr.clone(),
+        Arc::clone(&build_script_outputs),
+        run_files.stdout.clone(),
+        run_files.root_output.clone(),
         script_out_dir.clone(),
     );
     let build_scripts = build_runner.build_scripts.get(unit).cloned();
@@ -521,9 +570,11 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     let nightly_features_allowed = build_runner.bcx.gctx.nightly_features_allowed;
     let targets: Vec<Target> = unit.pkg.targets().to_vec();
     let msrv = unit.pkg.rust_version().cloned();
-    // Need a separate copy for the fresh closure.
+    // Need a separate copy for the fresh and reuse closures.
     let targets_fresh = targets.clone();
     let msrv_fresh = msrv.clone();
+    let targets_reuse = targets.clone();
+    let msrv_reuse = msrv.clone();
 
     let env_profile_name = unit.profile.name.to_uppercase();
     let built_with_debuginfo = build_runner
@@ -590,7 +641,7 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
 
         // And now finally, run the build command itself!
         state.running(&cmd);
-        let timestamp = paths::set_invocation_time(&timestamp_file)?;
+        let timestamp = fingerprint::stamp_invocation_time(&timestamp_file)?;
         let prefix = format!("[{} {}] ", id.name(), id.version());
         let mut log_messages_in_case_of_panic = Vec::new();
         let span = tracing::debug_span!("build_script", process = cmd.to_string());
@@ -738,13 +789,72 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
         Ok(())
     });
 
-    let mut job = fingerprint::prepare_target(build_runner, unit, false)?;
+    let access = enable_shared_reuse.then(|| Arc::new(Mutex::new(UnitAccess::Pending)));
+    let mut job = fingerprint::prepare_target_with_access(
+        build_runner,
+        unit,
+        false,
+        access.clone(),
+        captured_dep_gens,
+    )?;
     if job.freshness().is_dirty() {
+        if let Some(access) = access {
+            if let Some((check_reuse, sync_local)) = fingerprint::custom_build_built_elsewhere(
+                build_runner,
+                unit,
+                reuse_stdout,
+                reuse_root_output,
+            ) {
+                let reuse_work = Work::new(move |state| {
+                    let (
+                        id,
+                        library_name,
+                        pkg_descr,
+                        build_script_outputs,
+                        output_file,
+                        root_output_file,
+                        script_out_dir,
+                    ) = all_reuse;
+                    let actual_prev_out_dir = paths::read_bytes(&root_output_file)
+                        .and_then(|bytes| paths::bytes2path(&bytes))
+                        .unwrap_or_else(|_| script_out_dir.clone());
+                    let output = BuildOutput::parse_file(
+                        &output_file,
+                        library_name,
+                        &pkg_descr,
+                        &actual_prev_out_dir,
+                        &script_out_dir,
+                        nightly_features_allowed,
+                        &targets_reuse,
+                        &msrv_reuse,
+                    )?;
+                    if json_messages {
+                        emit_build_output(state, &output, script_out_dir.as_path(), id)?;
+                    }
+                    build_script_outputs
+                        .lock()
+                        .unwrap()
+                        .insert(id, metadata_hash, output);
+                    sync_local();
+                    Ok(())
+                });
+                let access_for_job = Arc::clone(&access);
+                job.before(Work::new(move |state| match *access_for_job.lock().unwrap() {
+                    UnitAccess::SharedReuse => reuse_work.call(state),
+                    UnitAccess::ExclusiveBuild => dirty.call(state),
+                    UnitAccess::Pending => {
+                        anyhow::bail!("unit lock decision was not initialized")
+                    }
+                }));
+                return Ok((job, Some((access, check_reuse))));
+            }
+        }
         job.before(dirty);
+        Ok((job, None))
     } else {
         job.before(fresh);
+        Ok((job, None))
     }
-    Ok(job)
 }
 
 /// When a build script run fails, store only log messages, and nuke other

@@ -86,10 +86,14 @@ impl Job {
         self.work = next.then(prev);
     }
 
-    /// Chains the given work by putting it after of our own unit of work.
-    pub fn after(&mut self, next: Work) {
+    /// Wraps the entire job work in `wrapper`, enabling RAII lock guards to
+    /// release exclusive locks on both error returns and panic unwinds.
+    pub fn wrap<F>(&mut self, wrapper: F)
+    where
+        F: FnOnce(Work) -> Work,
+    {
         let prev = mem::replace(&mut self.work, Work::noop());
-        self.work = prev.then(next);
+        self.work = wrapper(prev);
     }
 }
 

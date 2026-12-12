@@ -1556,13 +1556,13 @@ fn remove_with_file(
     }
     let mut lock_files = vec![path.join(".lock")];
     if let Ok(entries) = fs::read_dir(path) {
-        lock_files.extend(
-            entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|e| e == "lock")),
-        );
+        lock_files.extend(entries.flatten().map(|e| e.path()).filter(|p| {
+            p.file_name().is_some_and(|n| n == ".lock")
+                || p.extension().is_some_and(|e| e == "lock")
+        }));
     }
+    lock_files.sort_unstable();
+    lock_files.dedup();
     // Held until the directory is gone.
     let mut _locks = Vec::new();
     let mut locked_paths = HashSet::default();
@@ -1583,13 +1583,14 @@ fn remove_with_file(
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
     }
-    // Re-check for newly created session `*.lock` files (e.g. a concurrent
-    // rustc starting an incremental session after our initial read_dir).
+    // Re-check for newly created session `*.lock` or `.lock` files.
     if package.is_none() {
         if let Ok(entries) = fs::read_dir(path) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.extension().is_some_and(|e| e == "lock") && !locked_paths.contains(&p) {
+                let is_lock = p.file_name().is_some_and(|n| n == ".lock")
+                    || p.extension().is_some_and(|e| e == "lock");
+                if is_lock && !locked_paths.contains(&p) {
                     debug!("build.gc skipping {}: new session lock appeared", path.display());
                     removed.skipped_in_use = true;
                     return Ok(0);

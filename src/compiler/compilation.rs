@@ -526,6 +526,9 @@ impl<'gctx> Compilation<'gctx> {
 
         let cargo_exe = self.gctx.cargo_exe()?;
         cmd.env(crate::CARGO_ENV, cargo_exe);
+        if !crate::workspace::features::is_fork_defaults_disabled() {
+            cmd.env_remove(super::admission::ADMISSION_NESTED_ENV);
+        }
         if let Some(lock) = &self.checkout_lock {
             cmd.env(super::layout::CHECKOUT_LOCK_ENV, lock);
         }

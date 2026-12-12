@@ -28,6 +28,7 @@
 //!
 //! [`ops::cargo_compile::compile`]: crate::ops::compile
 
+pub mod admission;
 pub mod artifact;
 mod build_config;
 pub(crate) mod build_context;
@@ -93,7 +94,7 @@ pub(crate) use self::fingerprint::DirtyReason;
 pub use self::fingerprint::RustdocFingerprint;
 pub use self::job_queue::Freshness;
 use self::job_queue::{Job, JobQueue, JobState, Work};
-use self::locking::{LockKey, ReuseStatus, UnitAccess};
+use self::locking::{LockKey, ReuseStatus, UnitAccess, UnitLockSpec};
 pub(crate) use self::layout::Layout;
 pub use self::lto::Lto;
 use self::output_depinfo::output_depinfo;
@@ -371,6 +372,10 @@ fn compile<'gctx>(
                         may_omit_expected_outputs,
                         captured_dep_gens,
                     };
+                    job.set_unit_lock(UnitLockSpec {
+                        lock: lock.clone(),
+                        reuse: reuse_hook.clone(),
+                    });
                     match reuse_hook {
                         Some((access, check_reuse)) => {
                             job.wrap(move |inner| {
@@ -479,7 +484,7 @@ fn rustc(
     let package_id = unit.pkg.package_id();
     let target = Target::clone(&unit.target);
     let mode = unit.mode;
-    let capture_rusage = build_runner.bcx.capture_rusage();
+    let capture_rusage = build_runner.capture_rusage();
 
     exec.init(build_runner, unit);
     let exec = exec.clone();
@@ -924,42 +929,64 @@ fn verify_committed_after_downgrade(
     Ok(())
 }
 
+fn run_exclusive_unit_body(
+    state: &JobState<'_, '_>,
+    lock: &LockKey,
+    ctx: &UnitCommitContext,
+    inner: Work,
+    mut pre: Option<locking::PreAcquiredExclusive>,
+) -> CargoResult<()> {
+    let mut fallback_guard = if pre.is_none() {
+        Some(ExclusiveLockGuard {
+            state,
+            lock,
+            active: true,
+        })
+    } else {
+        None
+    };
+    if let Some(slot) = &ctx.captured_dep_gens {
+        fingerprint::capture_dep_gens_into(&ctx.dep_timestamps, slot)?;
+    }
+    fingerprint::clear_fingerprint(&ctx.fingerprint)?;
+    inner.call(state)?;
+    let committed_fp = fs::read(&ctx.fingerprint)
+        .with_context(|| format!("missing committed fingerprint `{}`", ctx.fingerprint.display()))?;
+    let committed_ts = if !ctx.expected_outputs.is_empty() {
+        Some(fs::read(&ctx.timestamp_file).with_context(|| {
+            format!("missing committed timestamp `{}`", ctx.timestamp_file.display())
+        })?)
+    } else {
+        None
+    };
+    let committed_outputs = collect_committed_outputs(ctx)?;
+    state.downgrade_to_shared(lock)?;
+    if let Some(ref mut g) = pre {
+        g.disarm();
+    }
+    if let Some(ref mut g) = fallback_guard {
+        g.active = false;
+    }
+    verify_committed_after_downgrade(
+        lock,
+        ctx,
+        &committed_fp,
+        committed_ts.as_deref(),
+        &committed_outputs,
+    )
+}
+
 /// Wraps a dirty non-shared unit with an RAII-guarded exclusive lock upgrade,
 /// capturing direct dependency build generations before running `inner`,
 /// clearing stale fingerprints, and fail-closed verifying commit integrity
 /// after downgrading to a shared lock.
 fn wrap_lock_exclusive(lock: LockKey, ctx: UnitCommitContext, inner: Work) -> Work {
     Work::new(move |state| {
-        state.lock_exclusive(&lock)?;
-        let mut guard = ExclusiveLockGuard {
-            state,
-            lock: &lock,
-            active: true,
-        };
-        if let Some(slot) = &ctx.captured_dep_gens {
-            fingerprint::capture_dep_gens_into(&ctx.dep_timestamps, slot)?;
+        let pre = state.take_pre_acquired_exclusive();
+        if pre.is_none() {
+            state.lock_exclusive(&lock)?;
         }
-        fingerprint::clear_fingerprint(&ctx.fingerprint)?;
-        inner.call(state)?;
-        let committed_fp = fs::read(&ctx.fingerprint)
-            .with_context(|| format!("missing committed fingerprint `{}`", ctx.fingerprint.display()))?;
-        let committed_ts = if !ctx.expected_outputs.is_empty() {
-            Some(fs::read(&ctx.timestamp_file).with_context(|| {
-                format!("missing committed timestamp `{}`", ctx.timestamp_file.display())
-            })?)
-        } else {
-            None
-        };
-        let committed_outputs = collect_committed_outputs(&ctx)?;
-        state.downgrade_to_shared(&lock)?;
-        guard.active = false;
-        verify_committed_after_downgrade(
-            &lock,
-            &ctx,
-            &committed_fp,
-            committed_ts.as_deref(),
-            &committed_outputs,
-        )
+        run_exclusive_unit_body(state, &lock, &ctx, inner, pre)
     })
 }
 
@@ -975,6 +1002,15 @@ fn wrap_lock_or_reuse(
     inner: Work,
 ) -> Work {
     Work::new(move |state| {
+        if let Some(pre) = state.take_pre_acquired_exclusive() {
+            // DrainState already acquired the exclusive lock and initialized
+            // `access = UnitAccess::ExclusiveBuild` under the lock.
+            return run_exclusive_unit_body(state, &lock, &ctx, inner, Some(pre));
+        }
+        if *access.lock().unwrap() == UnitAccess::SharedReuse {
+            // DrainState already acquired the shared lock and verified reuse.
+            return inner.call(state);
+        }
         let decision = state.lock_or_reuse(&lock, &*check_reuse)?;
         match decision {
             UnitAccess::ExclusiveBuild => {
@@ -1199,6 +1235,9 @@ fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     }
 
     base.inherit_jobserver(&build_runner.jobserver);
+    if build_runner.admission.is_some() {
+        base.env(admission::ADMISSION_NESTED_ENV, "1");
+    }
     build_deps_args(&mut base, build_runner, unit)?;
     add_cap_lints(build_runner.bcx, unit, &mut base);
     // A nightly rustc can run its frontend on several threads, which helps
@@ -1283,6 +1322,9 @@ fn prepare_rustdoc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
         rustdoc.arg("-Z").arg("crate-attr=allow(unused_features)");
     }
     rustdoc.inherit_jobserver(&build_runner.jobserver);
+    if build_runner.admission.is_some() {
+        rustdoc.env(admission::ADMISSION_NESTED_ENV, "1");
+    }
     let crate_name = unit.target.crate_name();
     rustdoc.arg("--crate-name").arg(&crate_name);
     add_path_args(bcx.ws, unit, &mut rustdoc);
@@ -1436,7 +1478,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let is_local = unit.is_local();
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
-    let capture_rusage = build_runner.bcx.capture_rusage();
+    let capture_rusage = build_runner.capture_rusage();
     let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;
 
     let mut output_options = OutputOptions::for_dirty(build_runner, unit);

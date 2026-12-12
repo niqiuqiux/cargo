@@ -451,6 +451,18 @@
               "type": "null"
             }
           ]
+        },
+        "admission": {
+          "description": "Cross-process global concurrency and memory admission control.\n\nLazily deserialized by the admission controller after checking\n`CARGO_FORK_ISOLATED=1` so isolated builds are unaffected by invalid\n`[build.admission]` values.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildAdmissionConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       }
     },
@@ -666,6 +678,101 @@
           "description": "Whether to remove target-dir subdirectories left by stock Cargo\n(`deps/`, `incremental/`, `build/`, `.fingerprint/`). Defaults to\n`false` so mixed official/fork workflows never delete official caches\nunexpectedly.",
           "type": [
             "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "BuildAdmissionConfig": {
+      "description": "Configuration for cross-process global concurrency and memory admission.\n\n```toml\n[build.admission]\nenabled = true\nmax-jobs = \"auto\"\nmemory = true\nmin-free-memory = \"auto\"\nmax-memory-percent = 85\ndefault-unit-memory = \"512 MiB\"\n\n[build.admission.package.game]\nmemory = \"5 GiB\"\n```",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Whether cross-process admission control is enabled. Defaults to `true`\nunless fork defaults are disabled (`CARGO_FORK_ISOLATED=1`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max-jobs": {
+          "description": "Maximum number of concurrent participating Dirty build jobs across Cargo\nprocesses sharing the admission domain (`1..=256`, `\"auto\"`, or\n`\"default\"` for host parallelism clamped to `1..=256`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdmissionMaxJobsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "memory": {
+          "description": "Whether memory admission and peak-RSS learning are enabled. Defaults to\n`true`; set `false` for CPU-slot-only admission.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "min-free-memory": {
+          "description": "Minimum available system/cgroup memory headroom to retain before\nadmitting additional concurrent jobs (`\"auto\"` = 10% of effective total\nmemory clamped to `256 MiB..=4 GiB` and capped at `25%` of total,\n`\"none\"` or `\"0\"` disables the floor while keeping the live\nestimate-vs-available check, or an explicit size using decimal\nB/kB/MB/GB or binary kiB/MiB/GiB).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max-memory-percent": {
+          "description": "Maximum percentage (`1..=100`) of effective total memory that\nconcurrent reserved jobs may claim together. Defaults to `85`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 1
+        },
+        "default-unit-memory": {
+          "description": "Fallback peak RSS estimate for unseen compile units: dependency\nbuild/test targets use `1x`, local workspace build/test targets use\n`2x`, local workspace check units use `1x`, dependency check units use\n`1/2`, and build script runs use `1/4`. Accepts decimal (B/kB/MB/GB) or\nbinary (kiB/MiB/GiB) units; defaults to `\"512 MiB\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "package": {
+          "description": "Optional per-package cold-start / minimum memory estimates keyed by\npackage name (e.g. `[build.admission.package.game] memory = \"5 GiB\"`).",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/BuildAdmissionPackageConfig"
+          }
+        }
+      }
+    },
+    "AdmissionMaxJobsConfig": {
+      "description": "Maximum concurrent Dirty build jobs (`1..=256`, `\"auto\"`, or `\"default\"`).",
+      "anyOf": [
+        {
+          "type": "integer",
+          "maximum": 256,
+          "minimum": 1
+        },
+        {
+          "type": "string",
+          "enum": [
+            "auto",
+            "default"
+          ]
+        }
+      ]
+    },
+    "BuildAdmissionPackageConfig": {
+      "description": "Per-package memory override under `[build.admission.package.<name>]`.",
+      "type": "object",
+      "properties": {
+        "memory": {
+          "description": "Expected peak RSS for build/test units of this package (decimal\nB/kB/MB/GB or binary kiB/MiB/GiB). Acts as the cold-start estimate and\nminimum floor for this package's build/test units (check units use `1/2`\nand build script runs use `1/4`).",
+          "type": [
+            "string",
             "null"
           ]
         }

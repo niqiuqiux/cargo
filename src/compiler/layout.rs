@@ -184,7 +184,12 @@ pub fn lock_checkout(
         if let Some(lock_path) = project_lock_path(build_root.as_path_unlocked()) {
             let parent = Filesystem::new(lock_path.parent().unwrap().to_path_buf());
             let name = lock_path.file_name().unwrap().to_str().unwrap();
-            Some(parent.open_ro_shared_create(name, ws.gctx(), "project build directory")?)
+            Some(lock_shared_maybe_bounded(
+                ws,
+                &parent,
+                name,
+                "project build directory",
+            )?)
         } else {
             None
         }
@@ -197,8 +202,96 @@ pub fn lock_checkout(
     if ws.gctx().get_env_os(CHECKOUT_LOCK_ENV) == Some(path.as_os_str()) {
         return Ok(Some((path, None, project_lock)));
     }
-    let lock = build_root.open_rw_exclusive_create(name, ws.gctx(), "checkout")?;
+    let lock = lock_exclusive_maybe_bounded(ws, &build_root, &name, "checkout")?;
     Ok(Some((path, Some(lock), project_lock)))
+}
+
+/// Returns `true` when this Cargo was spawned from a build script or proc macro
+/// under active cross-process admission. Such nested invocations must use
+/// bounded directory locks so neither self-cycles (e.g. outer `cargo build`
+/// holding `.cargo-artifact-lock` while its `build.rs` runs nested
+/// `cargo build`) nor cross-checkout admission cycles deadlock indefinitely.
+fn is_nested_under_admission(ws: &Workspace<'_>) -> bool {
+    !crate::workspace::features::is_fork_defaults_disabled()
+        && ws
+            .gctx()
+            .get_env_os(super::admission::ADMISSION_NESTED_ENV)
+            .is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn nested_lock_timeout(ws: &Workspace<'_>) -> std::time::Duration {
+    use std::time::Duration;
+
+    const DEFAULT_NESTED_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+    ws.gctx()
+        .get_env("CARGO_NESTED_LOCK_TIMEOUT_MS")
+        .or_else(|_| ws.gctx().get_env("CARGO_NESTED_CHECKOUT_LOCK_TIMEOUT_MS"))
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_NESTED_LOCK_TIMEOUT)
+}
+
+fn lock_exclusive_maybe_bounded(
+    ws: &Workspace<'_>,
+    dir: &Filesystem,
+    name: &str,
+    label: &str,
+) -> CargoResult<FileLock> {
+    if !is_nested_under_admission(ws) {
+        return dir.open_rw_exclusive_create(name, ws.gctx(), label);
+    }
+    lock_nested_bounded(ws, dir, name, label, || {
+        dir.try_open_rw_exclusive_create(name)
+    })
+}
+
+fn lock_shared_maybe_bounded(
+    ws: &Workspace<'_>,
+    dir: &Filesystem,
+    name: &str,
+    label: &str,
+) -> CargoResult<FileLock> {
+    if !is_nested_under_admission(ws) {
+        return dir.open_ro_shared_create(name, ws.gctx(), label);
+    }
+    lock_nested_bounded(ws, dir, name, label, || {
+        dir.try_open_ro_shared_create(name)
+    })
+}
+
+fn lock_nested_bounded(
+    ws: &Workspace<'_>,
+    dir: &Filesystem,
+    name: &str,
+    label: &str,
+    mut try_lock: impl FnMut() -> CargoResult<Option<FileLock>>,
+) -> CargoResult<FileLock> {
+    use std::time::{Duration, Instant};
+
+    let timeout = nested_lock_timeout(ws);
+    let path = dir.as_path_unlocked().join(name);
+    let deadline = Instant::now() + timeout;
+    let mut backoff = Duration::from_millis(20);
+    loop {
+        if let Some(lock) = try_lock()? {
+            return Ok(lock);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            anyhow::bail!(
+                "timed out after {timeout:?} waiting for {label} lock `{}` in a nested Cargo \
+                 invocation; the parent Cargo or another Cargo building that directory may be \
+                 holding the lock while waiting on an admission slot — increase \
+                 `build.admission.max-jobs`, or invoke the nested Cargo with \
+                 `CARGO_FORK_ISOLATED=1` and a separate `--target-dir`",
+                path.display()
+            );
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(backoff.min(remaining));
+        backoff = (backoff * 2).min(Duration::from_millis(250));
+    }
 }
 
 impl Layout {
@@ -245,15 +338,17 @@ impl Layout {
         } else {
             if ws.gctx().cli_unstable().fine_grain_locking && !must_take_build_dir_lock_exclusively
             {
-                Some(build_dest.open_ro_shared_create(
+                Some(lock_shared_maybe_bounded(
+                    ws,
+                    &build_dest,
                     ".cargo-build-lock",
-                    ws.gctx(),
                     "build directory",
                 )?)
             } else {
-                Some(build_dest.open_rw_exclusive_create(
+                Some(lock_exclusive_maybe_bounded(
+                    ws,
+                    &build_dest,
                     ".cargo-build-lock",
-                    ws.gctx(),
                     "build directory",
                 )?)
             }
@@ -267,7 +362,12 @@ impl Layout {
         let lock = if is_on_nfs_mount(root.as_path_unlocked()) {
             None
         } else {
-            Some(dest.open_ro_shared_create(".cargo-lock", ws.gctx(), "artifact directory")?)
+            Some(lock_shared_maybe_bounded(
+                ws,
+                &dest,
+                ".cargo-lock",
+                "artifact directory",
+            )?)
         };
 
         let artifact_dir = if must_take_artifact_dir_lock {
@@ -277,9 +377,10 @@ impl Layout {
             let artifact_dir_lock = if is_on_nfs_mount(root.as_path_unlocked()) {
                 None
             } else {
-                Some(dest.open_rw_exclusive_create(
+                Some(lock_exclusive_maybe_bounded(
+                    ws,
+                    &dest,
                     ".cargo-artifact-lock",
-                    ws.gctx(),
                     "artifact directory",
                 )?)
             };
@@ -309,9 +410,10 @@ impl Layout {
                 let lock = if is_on_nfs_mount(&shared_root) {
                     None
                 } else {
-                    Some(shared_dest.open_ro_shared_create(
+                    Some(lock_shared_maybe_bounded(
+                        ws,
+                        &shared_dest,
                         ".cargo-build-lock",
-                        ws.gctx(),
                         "shared build directory",
                     )?)
                 };

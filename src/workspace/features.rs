@@ -845,7 +845,7 @@ macro_rules! unstable_cli_options {
 
                 // Lets builds of several checkouts sharing a build-dir run concurrently.
                 unstable.fine_grain_locking =
-                    !is_fine_grain_locking_opt_out() && !is_fork_defaults_opt_out();
+                    !is_fine_grain_locking_opt_out() && !is_fork_defaults_disabled();
 
                 return unstable;
             }
@@ -1616,7 +1616,7 @@ pub fn is_nightly_toolchain(rustc_version: &semver::Version) -> bool {
 /// nightly Cargo, so a nightly rustc is enough.
 pub fn uses_nightly_defaults(rustc_version: &semver::Version) -> bool {
     is_nightly_toolchain(rustc_version)
-        || (!is_fork_defaults_opt_out() && matches!(rustc_version.pre.as_str(), "dev" | "nightly"))
+        || (!is_fork_defaults_disabled() && matches!(rustc_version.pre.as_str(), "dev" | "nightly"))
 }
 
 /// Temporary escape hatch to keep uplifting rlibs into the target-dir.
@@ -1644,6 +1644,26 @@ pub fn is_stop_rlib_uplift_opt_out() -> bool {
 )]
 pub fn is_fork_defaults_opt_out() -> bool {
     cfg!(debug_assertions) && env::var("__CARGO_FORK_DEFAULTS_OPT_OUT").as_deref() == Ok("1")
+}
+
+/// When `CARGO_FORK_ISOLATED=1` (or `true`), disable all fork sharing, fixed
+/// target/build directories, build-dir GC, fine-grained locking, and
+/// background self-update so isolated verification and frozen candidate builds
+/// behave like stock Cargo with an explicit `--target-dir` / `CARGO_TARGET_DIR`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Fork-only isolation switch"
+)]
+pub fn is_fork_isolated() -> bool {
+    env::var("CARGO_FORK_ISOLATED")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Whether fork-specific build sharing, fixed directories, GC, and profile
+/// overrides are disabled (either by the internal test opt-out or by explicit
+/// `CARGO_FORK_ISOLATED=1`).
+pub fn is_fork_defaults_disabled() -> bool {
+    is_fork_defaults_opt_out() || is_fork_isolated()
 }
 
 #[expect(

@@ -392,7 +392,7 @@ fn rustc(
     // (`OSO lib.rlib(member.o)`) instead, so the loose ones only take space,
     // and stale ones from earlier codegen unit splits pile up.
     let loose_objects_prefix = (matches!(unit.mode, CompileMode::Build)
-        && !crate::workspace::features::is_fork_defaults_opt_out()
+        && !crate::workspace::features::is_fork_defaults_disabled()
         && build_runner
             .bcx
             .target_data
@@ -435,6 +435,14 @@ fn rustc(
         .as_ref()
         .and_then(|s| s.record(unit, &build_runner.files().build_unit_dir(unit)));
     let out_dir_link = build_runner.files().out_dir_link(unit);
+    let incremental_lock = (unit.profile.incremental
+        && !crate::workspace::features::is_fork_defaults_disabled())
+    .then(|| {
+        (
+            build_runner.files().incremental_dir(unit),
+            unit.target.crate_name(),
+        )
+    });
     let sbom_files = build_runner.sbom_output_files(unit)?;
     let sbom = if !sbom_files.is_empty() {
         Some(build_sbom(build_runner, unit)?)
@@ -512,6 +520,14 @@ fn rustc(
                 let lock = shared_units::lock_out_dir(link)?;
                 shared_units::point_out_dir(link, &root)?;
                 Some(lock)
+            }
+            None => None,
+        };
+        // Held while rustc writes incremental sessions so GC never races to
+        // remove this crate's incremental directories concurrently.
+        let _inc_gc_lock = match &incremental_lock {
+            Some((inc_dir, krate)) => {
+                Some(build_dir_gc::lock_incremental_crate_shared(inc_dir, krate)?)
             }
             None => None,
         };
@@ -1419,7 +1435,7 @@ fn add_error_format_and_color(build_runner: &BuildRunner<'_, '_>, cmd: &mut Proc
 /// `CARGO_RUSTC_THREADS` overrides the default; `1` disables it.
 fn frontend_threads(bcx: &BuildContext<'_, '_>) -> Option<usize> {
     if !matches!(bcx.rustc().version.pre.as_str(), "nightly" | "dev")
-        || crate::workspace::features::is_fork_defaults_opt_out()
+        || crate::workspace::features::is_fork_defaults_disabled()
     {
         return None;
     }

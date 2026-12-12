@@ -101,8 +101,11 @@ pub struct BuildRunner<'a, 'gctx> {
     pub shared_units: Option<super::shared_units::SharedUnits>,
 
     /// Keeps other Cargos from building this checkout until the build ends.
-    /// Declared last so that it is released after every other lock.
+    /// Declared last so that they are released after every other lock.
     _checkout_lock: Option<FileLock>,
+    /// Shared project-level lock keeping cross-project GC away until this
+    /// build finishes.
+    _project_lock: Option<FileLock>,
 }
 
 impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
@@ -146,6 +149,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             lock_manager: Arc::new(LockManager::new()),
             shared_units: None,
             _checkout_lock: None,
+            _project_lock: None,
         })
     }
 
@@ -153,9 +157,10 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     /// build-dir, shared-deps and unit lock: a Cargo that waits for the
     /// checkout holds none of them. See [`layout::lock_checkout`].
     fn lock_checkout(&mut self) -> CargoResult<()> {
-        if let Some((path, lock)) = layout::lock_checkout(self.bcx.ws)? {
+        if let Some((path, lock, project_lock)) = layout::lock_checkout(self.bcx.ws)? {
             self.compilation.checkout_lock = Some(path);
             self._checkout_lock = lock;
+            self._project_lock = project_lock;
         }
         Ok(())
     }

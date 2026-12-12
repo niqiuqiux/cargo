@@ -236,7 +236,7 @@ impl<'gctx> Workspace<'gctx> {
         // Convention over configuration: `./target` and the shared build-dir
         // are fixed, so flags or env vars (often passed by tools and agents)
         // cannot scatter build output across the disk.
-        if crate::workspace::features::is_fork_defaults_opt_out() {
+        if crate::workspace::features::is_fork_defaults_disabled() {
             ws.target_dir = gctx.target_dir()?;
             ws.build_dir = gctx.build_dir(ws.root_manifest())?;
         } else {
@@ -318,7 +318,7 @@ impl<'gctx> Workspace<'gctx> {
         // Only cargo itself picks a target directory here, never the user.
         ws.target_dir = match target_dir {
             Some(dir) => Some(dir),
-            None if crate::workspace::features::is_fork_defaults_opt_out() => {
+            None if crate::workspace::features::is_fork_defaults_disabled() => {
                 ws.gctx.target_dir()?
             }
             None => None,
@@ -512,7 +512,7 @@ impl<'gctx> Workspace<'gctx> {
             // Unlike upstream, an explicit target-dir does not move the
             // build-dir: intermediate files stay in the shared, bounded one.
             .or_else(|| {
-                crate::workspace::features::is_fork_defaults_opt_out()
+                crate::workspace::features::is_fork_defaults_disabled()
                     .then(|| self.target_dir.clone())
                     .flatten()
             })
@@ -537,7 +537,7 @@ impl<'gctx> Workspace<'gctx> {
             self.gctx()
                 .custom_build_dir(&default, self.root_manifest())
                 .expect("template is correct")
-        } else if crate::workspace::features::is_fork_defaults_opt_out() {
+        } else if crate::workspace::features::is_fork_defaults_disabled() {
             self.default_target_dir()
         } else {
             // Checkouts of the same project (e.g. many `git worktree`s) share
@@ -563,7 +563,7 @@ impl<'gctx> Workspace<'gctx> {
         if self.build_dir.is_some()
             || self.target_dir.is_some()
             || self.root_maybe().is_embedded()
-            || crate::workspace::features::is_fork_defaults_opt_out()
+            || crate::workspace::features::is_fork_defaults_disabled()
             || self.gctx.get_env_os("CARGO_SHARED_DEPS") == Some("0".as_ref())
         {
             return None;
@@ -587,7 +587,7 @@ impl<'gctx> Workspace<'gctx> {
     pub fn shared_build_dir_root(&self) -> Option<&Path> {
         self.shared_build_dir_root
             .get_or_init(|| {
-                if crate::workspace::features::is_fork_defaults_opt_out() {
+                if crate::workspace::features::is_fork_defaults_disabled() {
                     return None;
                 }
                 let root = std::fs::canonicalize(self.root()).ok()?;

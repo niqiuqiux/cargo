@@ -376,7 +376,7 @@ impl<'gctx> InstallablePackage<'gctx> {
         let mut needs_cleanup = false;
         if !self.source_id.is_path() {
             // The configured target directory is ignored, see `Workspace::new`.
-            let configured = if crate::workspace::features::is_fork_defaults_opt_out() {
+            let configured = if crate::workspace::features::is_fork_defaults_disabled() {
                 self.gctx.target_dir()?
             } else {
                 None

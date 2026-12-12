@@ -13,8 +13,8 @@
 //!    first, it removes
 //!    * build units (`build/<pkg>/<hash>/`) not used for `build.gc.max-unused`,
 //!    * incremental session dirs (`incremental/<crate>-<id>/`) likewise, and
-//!      all but the [`KEEP_INCREMENTAL`] most recent of each crate (every
-//!      checkout, feature set and profile gets its own),
+//!      all but the `build.gc.keep-incremental` (default [`DEFAULT_KEEP_INCREMENTAL`])
+//!      most recent of each crate (every checkout, feature set and profile gets its own),
 //!    * leftovers from the old layout (`deps/`, `.fingerprint/`,
 //!      `build/<pkg>-<hash>/`),
 //!
@@ -64,10 +64,11 @@
 //!   recently built ones go whatever their age: a full disk fails every
 //!   build. `projects-max-size = "none"` turns both off.
 //!
-//! Directories a Cargo without this build-dir (e.g. the rustup proxy's) left
-//! in the target-dir (`./target/<profile>/{deps,incremental,build,.fingerprint}`)
-//! are removed once nothing has written to them for an hour: this Cargo never
-//! uses them, so nothing else would remove them.
+//! When `build.gc.clean-foreign-outputs = true` (off by default), directories
+//! a Cargo without this build-dir (e.g. the rustup proxy's) left in the
+//! target-dir (`./target/<profile>/{deps,incremental,build,.fingerprint}`) are
+//! removed once nothing has written to them for an hour and no Cargo holds the
+//! target profile's locks.
 //!
 //! Units of the current build are never removed, nor are units another Cargo
 //! holds a lock on (`-Zfine-grain-locking` keeps a shared lock on every unit
@@ -86,6 +87,7 @@ use filetime::FileTime;
 use tracing::debug;
 
 use crate::compiler::BuildRunner;
+use crate::compiler::layout::project_lock_path;
 use crate::compiler::locking::{GC_LOCK_FILE, is_gc_lock_file, unit_gc_lock_path};
 use crate::compiler::shared_units::{self, OUT_LINKS_DIR};
 use crate::util::flock;
@@ -127,8 +129,32 @@ const DEFAULT_FREQUENCY: Duration = Duration::from_secs(60 * 60);
 /// Shorter retry cooldown when GC left a build-dir over budget because
 /// concurrent builds held locks on remaining units.
 const RETRY_DELAY: Duration = Duration::from_secs(60);
-/// Incremental dirs kept per crate name, the most recently used first.
-const KEEP_INCREMENTAL: usize = 2;
+/// Default incremental dirs kept per crate name, the most recently used first.
+const DEFAULT_KEEP_INCREMENTAL: usize = 4;
+const INCREMENTAL_GC_LOCK_SUFFIX: &str = ".gc-lock";
+
+fn incremental_gc_lock_path(incremental_root: &Path, krate: &str) -> PathBuf {
+    incremental_root.join(format!(".{krate}{INCREMENTAL_GC_LOCK_SUFFIX}"))
+}
+
+/// Acquires a shared lock outside `<incremental_root>/<crate>-<id>/` for the
+/// duration of a `rustc` invocation so concurrent GC cannot race with a new
+/// incremental session being created for `krate`.
+pub(crate) fn lock_incremental_crate_shared(
+    incremental_root: &Path,
+    krate: &str,
+) -> CargoResult<fs::File> {
+    paths::create_dir_all(incremental_root)?;
+    let lock_path = incremental_gc_lock_path(incremental_root, krate);
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    flock::lock_shared(&file)?;
+    Ok(file)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum MaxSize {
@@ -153,6 +179,11 @@ struct GcSettings {
     projects_max_size: MaxSize,
     /// `None` means never collect.
     frequency: Option<Duration>,
+    /// Maximum incremental session dirs kept per crate name.
+    keep_incremental: usize,
+    /// Whether to clean stock Cargo target-dir subdirectories (`deps/`,
+    /// `incremental/`, `build/`, `.fingerprint/`).
+    clean_foreign_outputs: bool,
 }
 
 impl Default for GcSettings {
@@ -164,6 +195,8 @@ impl Default for GcSettings {
             shared_max_size: MaxSize::Bytes(DEFAULT_SHARED_MAX_SIZE),
             projects_max_size: MaxSize::Bytes(DEFAULT_PROJECTS_MAX_SIZE),
             frequency: Some(DEFAULT_FREQUENCY),
+            keep_incremental: DEFAULT_KEEP_INCREMENTAL,
+            clean_foreign_outputs: false,
         }
     }
 }
@@ -213,6 +246,8 @@ impl GcSettings {
             Some("always") => Some(Duration::ZERO),
             Some(s) => Some(span("frequency", s)?),
         };
+        let keep_incremental = cfg.keep_incremental.unwrap_or(DEFAULT_KEEP_INCREMENTAL);
+        let clean_foreign_outputs = cfg.clean_foreign_outputs.unwrap_or(false);
         Ok(Some(GcSettings {
             max_unused,
             max_size,
@@ -220,6 +255,8 @@ impl GcSettings {
             shared_max_size,
             projects_max_size,
             frequency,
+            keep_incremental,
+            clean_foreign_outputs,
         }))
     }
 }
@@ -239,7 +276,7 @@ pub fn run(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) {
 fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> CargoResult<()> {
     build_runner.lock_manager.release_gc_locks();
     let gctx = build_runner.bcx.gctx;
-    if features::is_fork_defaults_opt_out() {
+    if features::is_fork_defaults_disabled() {
         return Ok(());
     }
     let Some(settings) = GcSettings::from_config(build_runner)? else {
@@ -312,8 +349,17 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
         if dir == root {
             let target_dir = ws.target_dir().into_path_unlocked();
             collect_orphan_outputs(&target_dir, settings.max_unused, &mut removed)?;
-            if !root.starts_with(&target_dir) {
-                collect_foreign_outputs(&target_dir, FOREIGN_OUTPUTS_MAX_UNUSED, &mut removed)?;
+            if settings.clean_foreign_outputs && !root.starts_with(&target_dir) {
+                let active_target_locks: HashSet<PathBuf> = files
+                    .layouts()
+                    .flat_map(|l| l.held_target_locks().map(Path::to_path_buf))
+                    .collect();
+                collect_foreign_outputs(
+                    &target_dir,
+                    FOREIGN_OUTPUTS_MAX_UNUSED,
+                    &active_target_locks,
+                    &mut removed,
+                )?;
             }
         }
         // When this root is still over budget because concurrent builds held
@@ -482,6 +528,7 @@ struct Candidate {
     path: PathBuf,
     last_use: FileTime,
     package: Option<PathBuf>,
+    is_incremental: bool,
 }
 
 impl Candidate {
@@ -490,6 +537,16 @@ impl Candidate {
             path,
             last_use,
             package: None,
+            is_incremental: false,
+        }
+    }
+
+    fn incremental(path: PathBuf, last_use: FileTime) -> Candidate {
+        Candidate {
+            path,
+            last_use,
+            package: None,
+            is_incremental: true,
         }
     }
 }
@@ -515,6 +572,7 @@ fn collect(
                     path: pkg.clone(),
                     last_use: mtime(&pkg),
                     package: Some(pkg.clone()),
+                    is_incremental: false,
                 });
                 continue;
             }
@@ -535,6 +593,7 @@ fn collect(
                         path: unit,
                         last_use,
                         package: Some(pkg.clone()),
+                        is_incremental: false,
                     }),
             );
         }
@@ -551,15 +610,23 @@ fn collect(
         incremental.sort_by(|(a, a_use), (b, b_use)| {
             crate_name(a).cmp(crate_name(b)).then(b_use.cmp(a_use))
         });
-        for (i, (dir, last_use)) in incremental.iter().enumerate() {
-            let rank = incremental[..i]
-                .iter()
-                .filter(|(d, _)| crate_name(d) == crate_name(dir))
-                .count();
-            if rank >= KEEP_INCREMENTAL {
-                remove(dir, None, removed)?;
-            } else if *last_use < build_start {
-                candidates.push(Candidate::new(dir.clone(), *last_use));
+        let mut kept_for_crate = 0usize;
+        let mut last_crate: Option<&str> = None;
+        for (dir, last_use) in &incremental {
+            let name = crate_name(dir);
+            if last_crate != Some(name) {
+                last_crate = Some(name);
+                kept_for_crate = 0;
+            }
+            if *last_use >= build_start {
+                kept_for_crate += 1;
+                continue;
+            }
+            if kept_for_crate >= settings.keep_incremental {
+                remove_incremental(dir, removed)?;
+            } else {
+                kept_for_crate += 1;
+                candidates.push(Candidate::incremental(dir.clone(), *last_use));
             }
         }
         remove_dangling_out_links(profile);
@@ -579,42 +646,81 @@ fn collect(
     let mut kept = Vec::with_capacity(candidates.len());
     for c in candidates {
         if age(c.last_use) > settings.max_unused {
-            remove(&c.path, c.package.as_deref(), removed)?;
+            if c.is_incremental {
+                remove_incremental(&c.path, removed)?;
+            } else {
+                remove(&c.path, c.package.as_deref(), removed)?;
+            }
         } else {
             kept.push(c);
         }
     }
 
-    let max_size = match settings.max_size {
-        MaxSize::None => None,
-        MaxSize::Bytes(n) => Some(n),
-        MaxSize::Auto => Some(largest_build * 2),
-    };
     let mut over_budget = false;
-    if let Some(max_size) = max_size {
-        let mut total = 0;
-        for profile in &profiles {
-            for name in ["build", "incremental", "deps", ".fingerprint"] {
-                let dir = profile.join(name);
-                if dir.is_dir() {
-                    total += cargo_util::du(&dir, &[])?;
+    match settings.max_size {
+        MaxSize::None => {}
+        MaxSize::Auto => {
+            // `largest_build` measures non-incremental build units, so compare
+            // it only against non-incremental directories. Hot incremental dirs
+            // are bounded independently by `keep_incremental` and `max_unused`,
+            // avoiding hourly eviction of large monolith incremental caches.
+            let max_size = largest_build * 2;
+            let mut total = 0;
+            for profile in &profiles {
+                for name in ["build", "deps", ".fingerprint"] {
+                    let dir = profile.join(name);
+                    if dir.is_dir() {
+                        total += cargo_util::du(&dir, &[])?;
+                    }
                 }
             }
-        }
-        if tmp.is_dir() {
-            total += cargo_util::du(&tmp, &[])?;
-        }
-        debug!(
-            "build-dir {} is {total} bytes (limit {max_size})",
-            root.display()
-        );
-        for c in kept {
-            if total <= max_size {
-                break;
+            if tmp.is_dir() {
+                total += cargo_util::du(&tmp, &[])?;
             }
-            total = total.saturating_sub(remove(&c.path, c.package.as_deref(), removed)?);
+            debug!(
+                "build-dir {} artifacts are {total} bytes (auto limit {max_size})",
+                root.display()
+            );
+            for c in kept.into_iter().filter(|c| !c.is_incremental) {
+                if total <= max_size {
+                    break;
+                }
+                total = total.saturating_sub(remove(&c.path, c.package.as_deref(), removed)?);
+            }
+            over_budget = total > max_size;
         }
-        over_budget = total > max_size;
+        MaxSize::Bytes(max_size) => {
+            let mut total = 0;
+            for profile in &profiles {
+                for name in ["build", "incremental", "deps", ".fingerprint"] {
+                    let dir = profile.join(name);
+                    if dir.is_dir() {
+                        total += cargo_util::du(&dir, &[])?;
+                    }
+                }
+            }
+            if tmp.is_dir() {
+                total += cargo_util::du(&tmp, &[])?;
+            }
+            debug!(
+                "build-dir {} is {total} bytes (limit {max_size})",
+                root.display()
+            );
+            // Evict stale build artifacts before hot incremental caches.
+            kept.sort_by_key(|c| (c.is_incremental, c.last_use));
+            for c in kept {
+                if total <= max_size {
+                    break;
+                }
+                let freed = if c.is_incremental {
+                    remove_incremental(&c.path, removed)?
+                } else {
+                    remove(&c.path, c.package.as_deref(), removed)?
+                };
+                total = total.saturating_sub(freed);
+            }
+            over_budget = total > max_size;
+        }
     }
 
     // Clean up orphaned per-unit GC lock files and drop empty package dirs.
@@ -857,6 +963,7 @@ fn collect_orphan_outputs(
 fn collect_foreign_outputs(
     target_dir: &Path,
     max_unused: Duration,
+    active_target_locks: &HashSet<PathBuf>,
     removed: &mut Removed,
 ) -> CargoResult<()> {
     let mut profiles = Vec::new();
@@ -872,6 +979,66 @@ fn collect_foreign_outputs(
         }
     }
     for profile in profiles {
+        let mut _locks = Vec::new();
+        // Acquire exclusive locks on the target profile's build/artifact locks
+        // (and `.cargo-lock` when not already held shared by this Cargo) so we
+        // never delete directories used by a concurrent stock/isolated Cargo.
+        let build_lock_path = profile.join(".cargo-build-lock");
+        let build_lock = match fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&build_lock_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        match flock::try_lock_exclusive(&build_lock) {
+            Ok(()) => _locks.push(build_lock),
+            Err(fs::TryLockError::WouldBlock) => {
+                debug!("build.gc skipping foreign outputs in {}: build lock in use", profile.display());
+                continue;
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let mut busy = false;
+        for lock_name in [".cargo-artifact-lock", ".cargo-lock"] {
+            let lock_path = profile.join(lock_name);
+            if active_target_locks.contains(&lock_path) {
+                continue;
+            }
+            let file = match fs::File::open(&lock_path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    debug!(
+                        "build.gc skipping foreign outputs in {}: cannot open {}: {e}",
+                        profile.display(),
+                        lock_path.display()
+                    );
+                    busy = true;
+                    break;
+                }
+            };
+            match flock::try_lock_exclusive(&file) {
+                Ok(()) => _locks.push(file),
+                Err(fs::TryLockError::WouldBlock) => {
+                    debug!(
+                        "build.gc skipping foreign outputs in {}: {} in use",
+                        profile.display(),
+                        lock_name
+                    );
+                    busy = true;
+                    break;
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        if busy {
+            continue;
+        }
         for name in ["deps", "incremental", "build", ".fingerprint"] {
             let dir = profile.join(name);
             if !dir.is_dir() || age(newest_mtime_within(&dir, max_unused)) <= max_unused {
@@ -917,7 +1084,7 @@ fn collect_idle_projects(
             continue;
         }
         if idle > settings.max_unused {
-            strip_idle_project(&dir, settings.max_unused, removed)?;
+            try_strip_idle_project(&dir, settings.max_unused, removed)?;
         }
         projects.push((dir, idle));
     }
@@ -1049,14 +1216,134 @@ fn disk_space(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 
+struct ProjectGcLocks {
+    /// External sibling lock `<targets>/.<name>.project-lock`; kept held even
+    /// when internal handles inside `dir` must be dropped for Windows rename.
+    _project: Option<fs::File>,
+    /// Legacy/internal lock files inside `dir` (`.cargo-checkout-lock-*` and
+    /// `<profile>/.cargo-build-lock`).
+    internal: Vec<fs::File>,
+}
+
+/// Tries to take non-blocking exclusive locks on the sibling project lock
+/// (`<targets>/.<name>.project-lock`) as well as any existing checkout lock
+/// (`.cargo-checkout-lock-*`) and profile build lock (`<profile>/.cargo-build-lock`)
+/// in `dir`. Returns `Ok(None)` if the project disappeared, any lock is in use,
+/// or a lock file cannot be opened safely.
+fn try_lock_project_exclusive(dir: &Path) -> CargoResult<Option<ProjectGcLocks>> {
+    let mut project_lock = None;
+    if let Some(proj_lock) = project_lock_path(dir) {
+        let file = match fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&proj_lock)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                debug!(
+                    "build.gc skipping {}: cannot open project lock {}: {e}",
+                    dir.display(),
+                    proj_lock.display()
+                );
+                return Ok(None);
+            }
+        };
+        match flock::try_lock_exclusive(&file) {
+            Ok(()) => project_lock = Some(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                debug!("build.gc skipping {}: project lock in use", dir.display());
+                return Ok(None);
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+    let mut internal = Vec::new();
+    let mut lock_files = Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let is_checkout_lock = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".cargo-checkout-lock-"));
+        if is_checkout_lock {
+            lock_files.push(path);
+        }
+    }
+    for profile in profile_dirs(dir)? {
+        lock_files.push(profile.join(".cargo-build-lock"));
+    }
+    for path in lock_files {
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                debug!(
+                    "build.gc skipping {}: cannot open {}: {e}",
+                    dir.display(),
+                    path.display()
+                );
+                return Ok(None);
+            }
+        };
+        match flock::try_lock_exclusive(&file) {
+            Ok(()) => internal.push(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                debug!("build.gc skipping {}: in use", dir.display());
+                return Ok(None);
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+    Ok(Some(ProjectGcLocks {
+        _project: project_lock,
+        internal,
+    }))
+}
+
+/// Locks `dir` exclusively, re-verifies it is still idle beyond `max_unused`,
+/// and strips its incremental and stale `tmp/` directories.
+fn try_strip_idle_project(
+    dir: &Path,
+    max_unused: Duration,
+    removed: &mut Removed,
+) -> CargoResult<()> {
+    let Some(_locks) = try_lock_project_exclusive(dir)? else {
+        return Ok(());
+    };
+    if age(last_project_use(dir)?) <= max_unused {
+        return Ok(());
+    }
+    strip_idle_project_locked(dir, max_unused, removed)
+}
+
 /// Removes what only the next edit of an idle project would use: its
 /// incremental dirs, and `tmp/` entries unused for `max_unused`. Its build
 /// units stay, so building it again as it was rebuilds nothing.
+#[cfg(test)]
 fn strip_idle_project(dir: &Path, max_unused: Duration, removed: &mut Removed) -> CargoResult<()> {
+    let Some(_locks) = try_lock_project_exclusive(dir)? else {
+        return Ok(());
+    };
+    strip_idle_project_locked(dir, max_unused, removed)
+}
+
+fn strip_idle_project_locked(
+    dir: &Path,
+    max_unused: Duration,
+    removed: &mut Removed,
+) -> CargoResult<()> {
     let before = removed.bytes;
     for profile in profile_dirs(dir)? {
         for incremental in read_dirs(&profile.join("incremental"))? {
-            remove(&incremental, None, removed)?;
+            remove_incremental(&incremental, removed)?;
         }
     }
     let mut stale = Vec::new();
@@ -1093,53 +1380,24 @@ fn last_project_use(dir: &Path) -> CargoResult<FileTime> {
 /// build takes before any profile lock. It is first renamed away so that a
 /// build starting meanwhile gets a fresh, empty directory.
 fn remove_project(targets: &Path, dir: &Path, removed: &mut Removed) -> CargoResult<bool> {
-    let mut _locks = Vec::new();
-    let mut lock_files = Vec::new();
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
+    let Some(mut locks) = try_lock_project_exclusive(dir)? else {
+        return Ok(false);
     };
-    for entry in entries {
-        let path = entry?.path();
-        let is_checkout_lock = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(".cargo-checkout-lock-"));
-        if is_checkout_lock {
-            lock_files.push(path);
-        }
-    }
-    for profile in profile_dirs(dir)? {
-        lock_files.push(profile.join(".cargo-build-lock"));
-    }
-    for path in lock_files {
-        let Ok(file) = fs::File::open(path) else {
-            continue;
-        };
-        match flock::try_lock_exclusive(&file) {
-            Ok(()) => _locks.push(file),
-            Err(fs::TryLockError::WouldBlock) => {
-                debug!("build.gc skipping {}: in use", dir.display());
-                return Ok(false);
-            }
-            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
-        }
-    }
     let size = cargo_util::du(dir, &[]).unwrap_or(0);
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let trash = targets.join(format!(".{name}{REMOVING_SUFFIX}{}", std::process::id()));
     debug!("build.gc removing idle project {}", dir.display());
-    // Windows cannot rename a directory with open files, the lock files here.
+    // Windows cannot rename a directory with open files inside it: drop only
+    // the internal lock handles while keeping the external `.project-lock` held.
     let renamed = fs::rename(dir, &trash).or_else(|_| {
-        _locks.clear();
+        locks.internal.clear();
         fs::rename(dir, &trash)
     });
     if let Err(e) = renamed {
         debug!("build.gc skipping {}: {e}", dir.display());
         return Ok(false);
     }
-    drop(_locks);
+    drop(locks);
     paths::remove_dir_all(&trash)?;
     removed.projects += 1;
     removed.bytes += size;
@@ -1191,6 +1449,48 @@ fn profile_dirs(root: &Path) -> CargoResult<Vec<PathBuf>> {
         }
     }
     Ok(profiles)
+}
+
+/// Removes an incremental directory `<profile>/incremental/<crate>-<id>/`
+/// while holding an exclusive lock on the sibling `<profile>/incremental/.<crate>.gc-lock`
+/// file so no concurrent `rustc` can start a new session in it mid-removal.
+/// The `.gc-lock` file itself is kept so lock inodes stay stable.
+fn remove_incremental(dir: &Path, removed: &mut Removed) -> CargoResult<u64> {
+    let Some(incremental_root) = dir.parent() else {
+        return Ok(0);
+    };
+    let lock_path = incremental_gc_lock_path(incremental_root, crate_name(dir));
+    let file = match fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            debug!(
+                "build.gc skipping {}: cannot open incremental lock {}: {e}",
+                dir.display(),
+                lock_path.display()
+            );
+            removed.skipped_in_use = true;
+            return Ok(0);
+        }
+    };
+    match flock::try_lock_exclusive(&file) {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            debug!("build.gc skipping {}: incremental lock in use", dir.display());
+            removed.skipped_in_use = true;
+            return Ok(0);
+        }
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    // `_inc_lock` is held across `remove` until `dir` is gone.
+    let _inc_lock = file;
+    remove(dir, None, removed)
 }
 
 /// Removes a directory, returning the bytes freed. Skips build units another
@@ -1265,18 +1565,36 @@ fn remove_with_file(
     }
     // Held until the directory is gone.
     let mut _locks = Vec::new();
+    let mut locked_paths = HashSet::default();
     for lock_file in lock_files {
         let Ok(file) = fs::File::open(&lock_file) else {
             continue;
         };
         match flock::try_lock_exclusive(&file) {
-            Ok(()) => _locks.push(file),
+            Ok(()) => {
+                locked_paths.insert(lock_file);
+                _locks.push(file);
+            }
             Err(fs::TryLockError::WouldBlock) => {
                 debug!("build.gc skipping {}: in use", path.display());
                 removed.skipped_in_use = true;
                 return Ok(0);
             }
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+    // Re-check for newly created session `*.lock` files (e.g. a concurrent
+    // rustc starting an incremental session after our initial read_dir).
+    if package.is_none() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e == "lock") && !locked_paths.contains(&p) {
+                    debug!("build.gc skipping {}: new session lock appeared", path.display());
+                    removed.skipped_in_use = true;
+                    return Ok(0);
+                }
+            }
         }
     }
     let size = cargo_util::du(path, &[]).unwrap_or(0);
@@ -1306,17 +1624,34 @@ fn remove_with_file(
     Ok(size)
 }
 
-/// Removes `--out-dir` symlinks whose unit directory is gone, and their
-/// lock files.
+/// Removes `--out-dir` symlinks whose unit directory is gone while holding
+/// the link's exclusive lock. The `.lock` file itself is kept so concurrent
+/// builders never hold locks on unlinked inodes.
 fn remove_dangling_out_links(profile: &Path) {
     let Ok(entries) = fs::read_dir(profile.join(OUT_LINKS_DIR)) else {
         return;
     };
     for entry in entries.flatten() {
         let link = entry.path();
-        if link.is_symlink() && !link.exists() {
+        if !link.is_symlink() || link.exists() {
+            continue;
+        }
+        let lock_path = link.with_extension("lock");
+        let Ok(file) = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        else {
+            continue;
+        };
+        if flock::try_lock_exclusive(&file).is_ok()
+            && super::locking::is_current_lock(&file, &lock_path)
+            && link.is_symlink()
+            && !link.exists()
+        {
             let _ = fs::remove_file(&link);
-            let _ = fs::remove_file(link.with_extension("lock"));
         }
     }
 }
@@ -2026,7 +2361,13 @@ mod tests {
         }
         // Written a moment ago: a build may be running.
         let mut removed = Removed::default();
-        collect_foreign_outputs(&tmp, Duration::from_secs(3600), &mut removed).unwrap();
+        collect_foreign_outputs(
+            &tmp,
+            Duration::from_secs(3600),
+            &HashSet::default(),
+            &mut removed,
+        )
+        .unwrap();
         let result = (
             profile.join("deps").exists(),
             profile.join("incremental").exists(),
@@ -2193,5 +2534,106 @@ mod tests {
         let lines = fs::read_to_string(tmp.join(BUILD_SIZES_FILE)).unwrap();
         let _ = fs::remove_dir_all(&tmp);
         assert_eq!(lines.lines().count(), 3);
+    }
+
+    #[test]
+    fn auto_budget_preserves_hot_incremental_dirs() {
+        let tmp = std::env::temp_dir().join(format!("build-dir-gc-auto-inc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let stale_unit = tmp.join("debug/build/game/aaaaaaaaaaaaaaaa");
+        let hot_inc = tmp.join("debug/incremental/game-1111");
+        fs::create_dir_all(&stale_unit).unwrap();
+        fs::create_dir_all(&hot_inc).unwrap();
+        fs::write(stale_unit.join("libgame.rlib"), vec![0u8; 4096]).unwrap();
+        fs::write(stale_unit.join(LAST_USE_FILE), "").unwrap();
+        fs::write(hot_inc.join("s-session"), vec![0u8; 65536]).unwrap();
+        let old = hours_ago(1);
+        filetime::set_file_mtime(stale_unit.join("libgame.rlib"), old).unwrap();
+        filetime::set_file_mtime(stale_unit.join(LAST_USE_FILE), old).unwrap();
+        filetime::set_file_mtime(&stale_unit, old).unwrap();
+        filetime::set_file_mtime(hot_inc.join("s-session"), old).unwrap();
+        filetime::set_file_mtime(&hot_inc, old).unwrap();
+
+        // Auto budget (`largest_build = 100` -> 200 bytes) evicts the oversized
+        // stale unit, but does NOT evict the hot incremental dir bounded by
+        // `keep_incremental` and `max_unused`.
+        let mut removed = Removed::default();
+        let settings = GcSettings {
+            max_size: MaxSize::Auto,
+            ..GcSettings::default()
+        };
+        collect(
+            &tmp,
+            &HashSet::default(),
+            100,
+            FileTime::now(),
+            &settings,
+            None,
+            &mut removed,
+        )
+        .unwrap();
+        assert!(!stale_unit.exists(), "stale artifact unit should be evicted");
+        assert!(hot_inc.exists(), "hot incremental dir must survive Auto GC");
+
+        // An explicit byte cap still enforces the hard total limit across
+        // incremental directories as well.
+        let mut removed2 = Removed::default();
+        let hard_settings = GcSettings {
+            max_size: MaxSize::Bytes(0),
+            ..GcSettings::default()
+        };
+        collect(
+            &tmp,
+            &HashSet::default(),
+            100,
+            FileTime::now(),
+            &hard_settings,
+            None,
+            &mut removed2,
+        )
+        .unwrap();
+        assert!(
+            !hot_inc.exists(),
+            "explicit max-size=0 should still reclaim incremental dir"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_dangling_out_links_keeps_lock_file_and_skips_locked() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp =
+            std::env::temp_dir().join(format!("build-dir-gc-out-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let out_dir = tmp.join(OUT_LINKS_DIR);
+        fs::create_dir_all(&out_dir).unwrap();
+        let link = out_dir.join("game-deadbeef");
+        let lock_path = link.with_extension("lock");
+        std::os::unix::fs::symlink(tmp.join("nonexistent-unit"), &link).unwrap();
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let orig_ino = lock_file.metadata().unwrap().ino();
+
+        // While locked by a builder, GC skips removing the link and lock.
+        flock::lock_exclusive(&lock_file).unwrap();
+        remove_dangling_out_links(&tmp);
+        assert!(link.is_symlink(), "locked dangling link must not be removed");
+        assert!(lock_path.is_file());
+
+        // Once unlocked, GC removes the dangling symlink but keeps the lock
+        // file inode stable.
+        drop(lock_file);
+        remove_dangling_out_links(&tmp);
+        assert!(!link.is_symlink(), "unlocked dangling link should be removed");
+        assert!(lock_path.is_file(), "lock file must remain for inode stability");
+        assert_eq!(fs::metadata(&lock_path).unwrap().ino(), orig_ino);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

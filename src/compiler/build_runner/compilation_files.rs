@@ -34,7 +34,7 @@ use crate::workspace::features;
 const METADATA_VERSION: u8 = 2;
 
 fn uses_unit_local_build_script_out_dir(unit: &Unit) -> bool {
-    unit.mode.is_run_custom_build() && !features::is_fork_defaults_opt_out()
+    unit.mode.is_run_custom_build() && !features::is_fork_defaults_disabled()
 }
 
 /// Uniquely identify a [`Unit`] under specific circumstances, see [`Metadata`] for more.
@@ -157,10 +157,15 @@ pub struct CompilationFiles<'a, 'gctx> {
     metas: HashMap<Unit, Metadata>,
     /// For each Unit, a list all files produced.
     outputs: HashMap<Unit, OnceCell<Arc<Vec<OutputFile>>>>,
-    /// Units of path packages when they are keyed by content (see
+    /// Units of path packages when workspace unit sharing is active (see
     /// `shared_units`): they, or a dependency, get a new directory on every
-    /// edit.
+    /// edit, so their incremental cache lives in the profile's `incremental/`
+    /// and uses a stable `--out-dir` link.
     content_keyed: HashSet<Unit>,
+    /// Subset of `content_keyed` whose own output directory is shared across
+    /// checkouts by content hash (needs `-Zremap-cwd-prefix=.` so worktrees
+    /// share rustc's incremental cache).
+    shared_content_units: HashSet<Unit>,
 }
 
 /// Info about a single file emitted by the compiler.
@@ -202,13 +207,20 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             .cloned()
             .map(|unit| (unit, OnceCell::new()))
             .collect();
-        let content_keyed = match &build_runner.shared_units {
-            Some(_) => metas
-                .keys()
-                .filter(|u| !u.is_std && u.pkg.package_id().source_id().is_path())
-                .cloned()
-                .collect(),
-            None => HashSet::default(),
+        let (content_keyed, shared_content_units) = match &build_runner.shared_units {
+            Some(shared) => (
+                metas
+                    .keys()
+                    .filter(|u| !u.is_std && u.pkg.package_id().source_id().is_path())
+                    .cloned()
+                    .collect(),
+                metas
+                    .keys()
+                    .filter(|u| shared.content(u).is_some())
+                    .cloned()
+                    .collect(),
+            ),
+            None => (HashSet::default(), HashSet::default()),
         };
         CompilationFiles {
             ws: build_runner.bcx.ws,
@@ -219,6 +231,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             metas,
             outputs,
             content_keyed,
+            shared_content_units,
         }
     }
 
@@ -398,7 +411,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
     /// the profile's `incremental/`, shared by every checkout (see
     /// `remap_cwd`).
     pub fn incremental_dir(&self, unit: &Unit) -> PathBuf {
-        if !crate::workspace::features::is_fork_defaults_opt_out()
+        if !crate::workspace::features::is_fork_defaults_disabled()
             && !self.content_keyed.contains(unit)
         {
             self.build_unit_dir(unit).join("incremental")
@@ -415,7 +428,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
     /// when it was written from another working directory, so without it
     /// worktrees sharing one would only wipe each other's.
     pub fn remap_cwd(&self, unit: &Unit) -> bool {
-        self.content_keyed.contains(unit)
+        self.shared_content_units.contains(unit)
     }
 
     /// The path rustc is given as `--out-dir` for a unit whose output

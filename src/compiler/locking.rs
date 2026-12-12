@@ -76,7 +76,7 @@ impl LockManager {
         let key = LockKey::from_unit(build_runner, unit);
         tracing::Span::current().record("key", key.0.to_str());
 
-        if !crate::workspace::features::is_fork_defaults_opt_out() {
+        if !crate::workspace::features::is_fork_defaults_disabled() {
             // Dirty units release their write lock while queued. Keep GC away
             // from this specific unit until all jobs finish, using a sibling
             // lock outside the removable unit directory so other stale hashes

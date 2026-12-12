@@ -619,7 +619,7 @@
           ]
         },
         "max-size": {
-          "description": "When the build-dir grows past this size, least recently used build\nunits are removed until it fits. `\"none\"` disables the size limit;\n`\"auto\"` (the default) is twice the largest build within `max-unused`.\nCounts the whole build-dir: every target and profile.",
+          "description": "When the build-dir grows past this size, least recently used build\nunits are removed until it fits. `\"none\"` disables the size limit;\n`\"auto\"` (the default) bounds non-incremental artifacts (`build/`,\n`deps/`, `.fingerprint/`, `tmp/`) to twice the largest build within\n`max-unused`, while profile-level `incremental/` caches are bounded\nindependently by `keep-incremental` and `max-unused`. An explicit byte\nlimit caps the entire build-dir (including `incremental/`), evicting\nstale build artifacts before hot incremental caches.",
           "type": [
             "string",
             "null"
@@ -650,6 +650,22 @@
           "description": "How often to scan the build-dir: `\"always\"`, `\"never\"`, or a span.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "keep-incremental": {
+          "description": "Maximum number of incremental session directories kept per crate name\n(most recently used first). Defaults to 4.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "clean-foreign-outputs": {
+          "description": "Whether to remove target-dir subdirectories left by stock Cargo\n(`deps/`, `incremental/`, `build/`, `.fingerprint/`). Defaults to\n`false` so mixed official/fork workflows never delete official caches\nunexpectedly.",
+          "type": [
+            "boolean",
             "null"
           ]
         }

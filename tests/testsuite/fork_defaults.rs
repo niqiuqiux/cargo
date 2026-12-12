@@ -62,28 +62,38 @@ fn target_dir_cannot_be_moved() {
 }
 
 #[cargo_test]
-fn gc_keeps_two_incremental_dirs_per_crate() {
+fn gc_keeps_configured_incremental_dirs_per_crate() {
     let p = project().file("src/main.rs", "fn main() {}").build();
     fork_cargo(&p, "build").run();
 
     let incremental = shared_build_dir().join("debug/incremental");
-    for id in ["a", "b", "c", "d"] {
+    for id in ["a", "b", "c", "d", "e", "f"] {
         let dir = incremental.join(format!("bar-{id}"));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("s-session"), "").unwrap();
     }
+    let count_bar = || {
+        fs::read_dir(&incremental)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_str().unwrap().starts_with("bar-")
+            })
+            .count()
+    };
+
+    // Default keeps 4 incremental directories per crate name.
     fork_cargo(&p, "build")
         .env("CARGO_BUILD_GC_FREQUENCY", "always")
         .run();
+    assert_eq!(count_bar(), 4);
 
-    let left = fs::read_dir(&incremental)
-        .unwrap()
-        .filter(|e| {
-            let name = e.as_ref().unwrap().file_name();
-            name.to_str().unwrap().starts_with("bar-")
-        })
-        .count();
-    assert_eq!(left, 2);
+    // Explicit `build.gc.keep-incremental` overrides the default.
+    fork_cargo(&p, "build")
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .env("CARGO_BUILD_GC_KEEP_INCREMENTAL", "2")
+        .run();
+    assert_eq!(count_bar(), 2);
 }
 
 #[cargo_test]
@@ -1060,4 +1070,242 @@ fn nested_cargo_in_a_build_script_does_not_wait_for_its_parent() {
     wait_for_builds(&mut children, || {
         print_log_tails(&[("outer", log.clone())]);
     });
+}
+
+/// Test units stay checkout-local so `env!("CARGO_MANIFEST_DIR")` tests in
+/// multiple worktrees do not thrash each other's build units, while production
+/// libraries continue to be shared across worktrees.
+#[cargo_test]
+fn test_units_are_checkout_local_while_lib_stays_shared() {
+    let p = git::new("foo", |p| {
+        p.file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["bar"]
+            resolver = "2"
+            "#,
+        )
+        .file("bar/Cargo.toml", &basic_lib_manifest("bar"))
+        .file(
+            "bar/src/lib.rs",
+            r#"
+            pub fn val() -> u32 { 42 }
+
+            #[cfg(test)]
+            mod tests {
+                #[test]
+                fn manifest_dir_matches_checkout() {
+                    let expected = std::env::var("EXPECTED_MANIFEST_DIR").unwrap();
+                    assert_eq!(env!("CARGO_MANIFEST_DIR"), expected);
+                }
+            }
+            "#,
+        )
+        .file(
+            "bar/tests/integration.rs",
+            r#"
+            #[test]
+            fn integration_manifest_dir_matches_checkout() {
+                assert_eq!(bar::val(), 42);
+                let expected = std::env::var("EXPECTED_MANIFEST_DIR").unwrap();
+                assert_eq!(env!("CARGO_MANIFEST_DIR"), expected);
+            }
+            "#,
+        )
+    });
+    let repo = git2::Repository::open(p.root()).unwrap();
+    let wt = paths::root().join("wt");
+    repo.worktree("wt", &wt, Some(&git2::WorktreeAddOptions::new()))
+        .unwrap();
+
+    // Production lib compiled in main checkout is reused in worktree.
+    fork_cargo(&p, "build -p bar")
+        .with_stderr_contains("[COMPILING] bar v0.5.0 ([ROOT]/foo/bar)")
+        .run();
+    fork_cargo(&p, "build -p bar")
+        .cwd(&wt)
+        .with_stderr_does_not_contain("[COMPILING] bar [..]")
+        .run();
+
+    // Tests read CARGO_MANIFEST_DIR and get checkout-local units: each checkout
+    // builds its own test binaries once and switching back never recompiles.
+    let main_bar = p.root().join("bar");
+    let wt_bar = wt.join("bar");
+    fork_cargo(&p, "test -p bar")
+        .env("EXPECTED_MANIFEST_DIR", &main_bar)
+        .run();
+    fork_cargo(&p, "test -p bar")
+        .cwd(&wt)
+        .env("EXPECTED_MANIFEST_DIR", &wt_bar)
+        .run();
+
+    // Switching back to main checkout or worktree reuses each checkout's own
+    // test units with zero recompilation (no BOUND ping-pong).
+    fork_cargo(&p, "test -p bar")
+        .env("EXPECTED_MANIFEST_DIR", &main_bar)
+        .with_stderr_does_not_contain("[COMPILING] [..]")
+        .run();
+    fork_cargo(&p, "test -p bar")
+        .cwd(&wt)
+        .env("EXPECTED_MANIFEST_DIR", &wt_bar)
+        .with_stderr_does_not_contain("[COMPILING] [..]")
+        .run();
+}
+
+/// Two worktrees concurrently running `cargo test` on crates whose tests read
+/// `env!("CARGO_MANIFEST_DIR")` never livelock or overwrite each other's units.
+#[cargo_test]
+fn parallel_bound_test_units_do_not_livelock() {
+    let p = git::new("ws", |p| {
+        p.file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["a", "b"]
+            resolver = "2"
+            "#,
+        )
+        .file("a/Cargo.toml", &basic_lib_manifest("a"))
+        .file(
+            "a/src/lib.rs",
+            r#"
+            pub fn a() -> u32 { 1 }
+            #[cfg(test)]
+            #[test]
+            fn test_a() {
+                assert_eq!(env!("CARGO_MANIFEST_DIR"), std::env::var("EXPECTED_A").unwrap());
+            }
+            "#,
+        )
+        .file("b/Cargo.toml", &basic_lib_manifest("b"))
+        .file(
+            "b/src/lib.rs",
+            r#"
+            pub fn b() -> u32 { 2 }
+            #[cfg(test)]
+            #[test]
+            fn test_b() {
+                assert_eq!(env!("CARGO_MANIFEST_DIR"), std::env::var("EXPECTED_B").unwrap());
+            }
+            "#,
+        )
+    });
+    let repo = git2::Repository::open(p.root()).unwrap();
+    let wt = paths::root().join("ws-wt");
+    repo.worktree("ws-wt", &wt, Some(&git2::WorktreeAddOptions::new()))
+        .unwrap();
+
+    let log_main = paths::root().join("bound-main.log");
+    let log_wt = paths::root().join("bound-wt.log");
+    let spawn = |cwd: &std::path::Path, args: &str, log: &std::path::Path| {
+        let mut cmd = fork_cargo(&p, args).cwd(cwd).build_command();
+        cmd.env("EXPECTED_A", cwd.join("a"))
+            .env("EXPECTED_B", cwd.join("b"))
+            .stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(log).unwrap());
+        cmd.spawn().unwrap()
+    };
+    let mut children = [
+        spawn(p.root().as_path(), "test -p a -p b -j1", &log_main),
+        spawn(&wt, "test -p b -p a -j1", &log_wt),
+    ];
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[("main", log_main.clone()), ("wt", log_wt.clone())]);
+    });
+}
+
+/// `CARGO_FORK_ISOLATED=1` honors `--target-dir`/`CARGO_TARGET_DIR`, disables
+/// shared build/deps dirs, disables GC and does not treat an external target
+/// directory as a shared build directory.
+#[cargo_test]
+fn isolated_mode_honors_target_dir_and_skips_shared_cache() {
+    Package::new("dep", "1.0.0")
+        .file("src/lib.rs", "pub fn v() -> u32 { 7 }")
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "iso"
+            version = "0.1.0"
+            edition = "2015"
+
+            [dependencies]
+            dep = "1.0"
+            "#,
+        )
+        .file("src/main.rs", "fn main() { println!(\"{}\", dep::v()); }")
+        .build();
+
+    let external_target = paths::root().join("isolated-out");
+    fork_cargo(&p, "build")
+        .env("CARGO_FORK_ISOLATED", "1")
+        .env("CARGO_TARGET_DIR", &external_target)
+        .with_stderr_does_not_contain("[WARNING] ignoring the configured target directory [..]")
+        .run();
+
+    // `{workspace-name}` is a fork-only template variable and must be rejected
+    // in isolated mode rather than expanding into a shared directory.
+    fork_cargo(&p, "check")
+        .env("CARGO_FORK_ISOLATED", "1")
+        .env("CARGO_BUILD_BUILD_DIR", "{cargo-cache-home}/targets/{workspace-name}")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] unexpected variable `workspace-name` [..]")
+        .run();
+
+    assert!(
+        external_target
+            .join(format!("debug/iso{}", std::env::consts::EXE_SUFFIX))
+            .is_file()
+    );
+    assert!(
+        !paths::cargo_home().join("targets").exists(),
+        "isolated mode must not create ~/.cargo/targets"
+    );
+    assert!(
+        !p.root().join("target").exists(),
+        "isolated mode must honor CARGO_TARGET_DIR instead of ./target"
+    );
+    assert!(
+        !external_target.join("debug/.out").exists(),
+        "isolated mode must not enable shared_units .out links"
+    );
+}
+
+/// Stock Cargo target subdirectories are preserved by default and only removed
+/// when `build.gc.clean-foreign-outputs = true`.
+#[cargo_test]
+fn gc_preserves_foreign_outputs_by_default() {
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    let foreign_deps = p.root().join("target/debug/deps");
+    fs::create_dir_all(&foreign_deps).unwrap();
+    fs::write(p.root().join("target/debug/.cargo-lock"), "").unwrap();
+    fs::write(foreign_deps.join("libstale.rlib"), "old").unwrap();
+    let old = filetime::FileTime::from_unix_time(
+        filetime::FileTime::now().unix_seconds() - 2 * 24 * 3600,
+        0,
+    );
+    filetime::set_file_mtime(foreign_deps.join("libstale.rlib"), old).unwrap();
+    filetime::set_file_mtime(&foreign_deps, old).unwrap();
+
+    // Default: foreign outputs stay untouched.
+    fork_cargo(&p, "build")
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .run();
+    assert!(
+        foreign_deps.is_dir(),
+        "foreign target/debug/deps must be preserved by default"
+    );
+
+    // Explicit opt-in removes stale foreign outputs.
+    fork_cargo(&p, "build")
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .env("CARGO_BUILD_GC_CLEAN_FOREIGN_OUTPUTS", "true")
+        .run();
+    assert!(
+        !foreign_deps.exists(),
+        "explicit clean-foreign-outputs=true should remove stale foreign dirs"
+    );
 }

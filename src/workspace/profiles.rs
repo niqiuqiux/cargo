@@ -301,7 +301,7 @@ impl Profiles {
     pub fn enable_default_dev_codegen_backend(&mut self, gctx: &GlobalContext) -> CargoResult<()> {
         #[expect(clippy::disallowed_methods, reason = "fork-only opt out")]
         if std::env::var("CARGO_DEV_CRANELIFT").as_deref() == Ok("0")
-            || crate::workspace::features::is_fork_defaults_opt_out()
+            || crate::workspace::features::is_fork_defaults_disabled()
         {
             return Ok(());
         }
@@ -565,7 +565,7 @@ impl ProfileMaker {
         // large share of build time and of the build-dir's size. An explicit
         // `debug` anywhere below overrides this.
         if profile.root == ProfileRoot::Debug
-            && !crate::workspace::features::is_fork_defaults_opt_out()
+            && !crate::workspace::features::is_fork_defaults_disabled()
         {
             profile.debuginfo = DebugInfo::Resolved(if is_member || pkg_id.is_none() {
                 TomlDebugInfo::LineTablesOnly

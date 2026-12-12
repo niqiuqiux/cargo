@@ -130,7 +130,7 @@ pub struct SharedUnits {
 impl SharedUnits {
     pub fn new(bcx: &BuildContext<'_, '_>) -> CargoResult<Option<SharedUnits>> {
         let gctx = bcx.gctx;
-        if crate::workspace::features::is_fork_defaults_opt_out()
+        if crate::workspace::features::is_fork_defaults_disabled()
             || gctx.get_env_os("CARGO_SHARE_WORKSPACE_UNITS") == Some("0".as_ref())
         {
             return Ok(None);
@@ -187,12 +187,24 @@ impl SharedUnits {
     }
 
     /// The content the unit is keyed by, if it is.
+    ///
+    /// Test and benchmark targets, as well as `CompileMode::Test` and
+    /// `CompileMode::Check { test: true }`, stay checkout-local: test code
+    /// frequently reads `env!("CARGO_MANIFEST_DIR")` or fixture paths relative
+    /// to its checkout, which would otherwise cause cross-worktree thrashing
+    /// and livelocks on `BOUND` markers while production libraries can still
+    /// be shared safely across worktrees.
     pub fn content(&self, unit: &Unit) -> Option<&UnitContent> {
+        if unit.target.is_test() || unit.target.is_bench() {
+            return None;
+        }
         match unit.mode {
-            CompileMode::Build | CompileMode::Check { .. } | CompileMode::Test => self
+            CompileMode::Build | CompileMode::Check { test: false } => self
                 .targets
                 .get(&(unit.pkg.package_id(), unit.target.clone())),
-            CompileMode::Doc
+            CompileMode::Test
+            | CompileMode::Check { test: true }
+            | CompileMode::Doc
             | CompileMode::Doctest
             | CompileMode::Docscrape
             | CompileMode::RunCustomBuild => None,

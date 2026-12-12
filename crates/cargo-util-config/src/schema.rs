@@ -659,8 +659,12 @@ pub struct BuildDirGcConfig {
     pub max_unused: Option<String>,
     /// When the build-dir grows past this size, least recently used build
     /// units are removed until it fits. `"none"` disables the size limit;
-    /// `"auto"` (the default) is twice the largest build within `max-unused`.
-    /// Counts the whole build-dir: every target and profile.
+    /// `"auto"` (the default) bounds non-incremental artifacts (`build/`,
+    /// `deps/`, `.fingerprint/`, `tmp/`) to twice the largest build within
+    /// `max-unused`, while profile-level `incremental/` caches are bounded
+    /// independently by `keep-incremental` and `max-unused`. An explicit byte
+    /// limit caps the entire build-dir (including `incremental/`), evicting
+    /// stale build artifacts before hot incremental caches.
     pub max_size: Option<String>,
     /// Build units of the build-dir every project shares, and whole project
     /// build-dirs, not used for longer than this are removed. Defaults to
@@ -678,6 +682,14 @@ pub struct BuildDirGcConfig {
     pub projects_max_size: Option<String>,
     /// How often to scan the build-dir: `"always"`, `"never"`, or a span.
     pub frequency: Option<String>,
+    /// Maximum number of incremental session directories kept per crate name
+    /// (most recently used first). Defaults to 4.
+    pub keep_incremental: Option<usize>,
+    /// Whether to remove target-dir subdirectories left by stock Cargo
+    /// (`deps/`, `incremental/`, `build/`, `.fingerprint/`). Defaults to
+    /// `false` so mixed official/fork workflows never delete official caches
+    /// unexpectedly.
+    pub clean_foreign_outputs: Option<bool>,
 }
 
 /// Metrics collection for build analysis.

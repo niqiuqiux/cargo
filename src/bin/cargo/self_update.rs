@@ -120,7 +120,9 @@ pub fn maybe_spawn(gctx: &GlobalContext) {
         .is_some_and(|v| v == "0" || v == "false");
     if gctx.get_env_os("CI").is_some()
         || off
-        || cargo::workspace::features::is_fork_defaults_opt_out()
+        || !gctx.network_allowed()
+        || !gctx.lock_update_allowed()
+        || cargo::workspace::features::is_fork_defaults_disabled()
     {
         return;
     }

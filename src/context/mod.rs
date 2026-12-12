@@ -735,7 +735,7 @@ impl GlobalContext {
         val: &ConfigRootRelativePathTemplate,
         workspace_manifest_path: &Path,
     ) -> CargoResult<Filesystem> {
-        let replacements = [
+        let mut replacements = vec![
             (
                 "{workspace-root}",
                 workspace_manifest_path
@@ -759,15 +759,13 @@ impl GlobalContext {
                 let hash = crate::util::hex::short_hash(&real_path);
                 format!("{}{}{}", &hash[0..2], std::path::MAIN_SEPARATOR, &hash[2..])
             }),
-            ("{workspace-name}", workspace_name(workspace_manifest_path)),
         ];
+        if !crate::workspace::features::is_fork_defaults_disabled() {
+            replacements.push(("{workspace-name}", workspace_name(workspace_manifest_path)));
+        }
 
         let template_variables = replacements
             .iter()
-            .filter(|(key, _)| {
-                *key != "{workspace-name}"
-                    || !crate::workspace::features::is_fork_defaults_opt_out()
-            })
             .map(|(key, _)| key[1..key.len() - 1].to_string())
             .collect_vec();
 

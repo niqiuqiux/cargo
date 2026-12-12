@@ -60,7 +60,6 @@ fn main() {
         let _token = cargo::util::job::setup();
         cli::main(&mut gctx)
     };
-    self_update::maybe_spawn(&gctx);
 
     match result {
         Err(e) => cargo::exit_with_error(e, &mut *gctx.shell()),
@@ -482,24 +481,35 @@ fn pin_rustup_toolchain() {
     // would ask `rustup` again, starting processes without end.
     const PIN_GUARD: &str = "__CARGO_FORK_PINNING_TOOLCHAIN";
     let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
-    let has_home = std::env::var_os("RUSTUP_HOME").is_some();
-    // Both set: run through a rustup proxy, or set up like one.
-    if (toolchain.is_some() && has_home)
-        || std::env::var_os("RUSTC").is_some()
-        || std::env::var_os(PIN_GUARD).is_some()
-    {
+    let rustup_home = std::env::var_os("RUSTUP_HOME");
+    let has_home = rustup_home.is_some();
+    if std::env::var_os("RUSTC").is_some() || std::env::var_os(PIN_GUARD).is_some() {
         return;
     }
     // Like the proxy, set the full toolchain name and `RUSTUP_HOME`: Cargo
     // keys its cache of `rustc -vV` on them. A user's `RUSTUP_TOOLCHAIN=1.99.1`
-    // alone names no toolchain directory, so Cargo would run the `rustc`
-    // proxy, cache what one toolchain answered under a key that is the same
-    // for every toolchain, and give the next toolchain's build the units of
-    // the previous one (E0514). An absolute path is already exact.
-    if !toolchain
-        .as_deref()
-        .is_some_and(|t| std::path::Path::new(t).is_absolute())
-    {
+    // (even when `RUSTUP_HOME` is also set explicitly) names no toolchain
+    // directory, so Cargo would disable its rustc info cache or run the `rustc`
+    // proxy inconsistently. An absolute path or an existing toolchain dir under
+    // `RUSTUP_HOME/toolchains/` is already exact.
+    let exact_toolchain = toolchain.as_deref().is_some_and(|t| {
+        let path = std::path::Path::new(t);
+        if path.is_absolute() {
+            return true;
+        }
+        rustup_home.as_deref().is_some_and(|home| {
+            std::path::Path::new(home)
+                .join("toolchains")
+                .join(t)
+                .join("bin")
+                .join(format!("rustc{}", std::env::consts::EXE_SUFFIX))
+                .is_file()
+        })
+    });
+    if exact_toolchain && has_home {
+        return;
+    }
+    if !exact_toolchain {
         let Ok(out) = std::process::Command::new("rustup")
             .args(["show", "active-toolchain"])
             .env(PIN_GUARD, "1")

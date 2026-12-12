@@ -694,3 +694,146 @@ fn fork_short_toolchain_name_without_rustup_home() {
         .with_stderr_does_not_contain("rustc a running")
         .run();
 }
+
+/// Same as [`fork_short_toolchain_name_without_rustup_home`], except
+/// `RUSTUP_HOME` is explicitly set (e.g. XDG layout) alongside a short
+/// `RUSTUP_TOOLCHAIN` name. Cargo must still expand the short name instead of
+/// assuming `RUSTUP_HOME` + `RUSTUP_TOOLCHAIN` only come from the rustup proxy.
+#[cargo_test]
+fn fork_short_toolchain_name_with_rustup_home() {
+    let rustup_home = home().join(".custom-rustup");
+    let real_rustc = cargo_util::paths::resolve_executable("rustc".as_ref()).unwrap();
+    for name in ["a", "b"] {
+        let full = format!("{name}-test-host");
+        let bin = rustup_home.join("toolchains").join(&full).join("bin");
+        bin.mkdir_p();
+        // Verify inside the toolchain's own `rustc` (before stripping/restoring
+        // env for the real compiler) that Cargo expanded the short toolchain
+        // name, even when Cargo bypasses the `rustc` proxy directly.
+        let mut env = vec![("CARGO_RUSTUP_TEST_real_rustc", real_rustc.clone())];
+        let rustup_home_setup = match std::env::var_os("RUSTUP_HOME") {
+            Some(h) => {
+                env.push(("CARGO_RUSTUP_TEST_RUSTUP_HOME", h.into()));
+                ".env(\"RUSTUP_HOME\", env!(\"CARGO_RUSTUP_TEST_RUSTUP_HOME\"))"
+            }
+            None => ".env_remove(\"RUSTUP_HOME\")",
+        };
+        let rustup_tc_setup = match std::env::var_os("RUSTUP_TOOLCHAIN") {
+            Some(t) => format!(
+                ".env(\"RUSTUP_TOOLCHAIN\", \"{}\")",
+                t.into_string().unwrap()
+            ),
+            None => ".env_remove(\"RUSTUP_TOOLCHAIN\")".to_string(),
+        };
+        let id = format!("test-toolchain: {name}");
+        make_exe(
+            &bin,
+            "rustc",
+            &format!(
+                r#"
+                let got_tc = std::env::var("RUSTUP_TOOLCHAIN").expect("RUSTUP_TOOLCHAIN");
+                assert_eq!(got_tc, "{full}", "expected expanded RUSTUP_TOOLCHAIN inside toolchain rustc");
+                eprintln!("rustc {name} running");
+                let mut cmd = std::process::Command::new(env!("CARGO_RUSTUP_TEST_real_rustc"));
+                cmd.args(std::env::args_os().skip(1))
+                    {rustup_tc_setup}
+                    {rustup_home_setup};
+                if std::env::args().skip(1).eq(["-vV"]) {{
+                    let out = cmd.output().unwrap();
+                    print!("{{}}", String::from_utf8(out.stdout).unwrap());
+                    println!("{id}");
+                    std::process::exit(out.status.code().unwrap_or(2));
+                }}
+                let r = cmd.status();
+                std::process::exit(r.unwrap().code().unwrap_or(2));
+                "#
+            ),
+            &env,
+        );
+    }
+
+    let cargo_bin = home().join(".cargo").join("bin");
+    cargo_bin.mkdir_p();
+    let rustup_log = root().join("rustup-calls.log");
+    let proxy = make_exe(
+        &cargo_bin,
+        "rustc",
+        r#"
+            let mut args = std::env::args_os();
+            let stem = std::path::PathBuf::from(args.next().unwrap())
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let home = std::path::PathBuf::from(
+                std::env::var_os("RUSTUP_HOME").expect("RUSTUP_HOME"),
+            );
+            let tc = std::env::var("RUSTUP_TOOLCHAIN").expect("RUSTUP_TOOLCHAIN");
+            let args: Vec<_> = args.collect();
+            if stem == "rustup" {
+                assert_eq!(args, ["show", "active-toolchain"]);
+                let full = if home.join("toolchains").join(&tc).exists() {
+                    tc.clone()
+                } else {
+                    format!("{tc}-test-host")
+                };
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(env!("CARGO_RUSTUP_TEST_LOG"))
+                    .unwrap();
+                use std::io::Write as _;
+                writeln!(f, "{tc}->{full}").unwrap();
+                println!("{full} (overridden by environment variable RUSTUP_TOOLCHAIN)");
+                return;
+            }
+            assert_eq!(stem, "rustc");
+            // Cargo must have expanded the short toolchain name before spawning rustc.
+            assert!(
+                tc.ends_with("-test-host"),
+                "expected expanded RUSTUP_TOOLCHAIN, got {tc:?}"
+            );
+            let rustc = home.join("toolchains").join(&tc).join("bin").join("rustc");
+            let r = std::process::Command::new(rustc).args(args).status();
+            std::process::exit(r.unwrap().code().unwrap_or(2));
+        "#,
+        &[("CARGO_RUSTUP_TEST_LOG", rustup_log.clone())],
+    );
+    fs::hard_link(
+        &proxy,
+        cargo_bin.join("rustup").with_extension(EXE_EXTENSION),
+    )
+    .unwrap();
+
+    let p = project().file("src/lib.rs", "").build();
+    let path = prepend_path(&cargo_bin);
+    let check = |toolchain: &str| {
+        let mut execs = p.cargo("check");
+        execs
+            .env_remove("__CARGO_FORK_DEFAULTS_OPT_OUT")
+            .env("RUSTUP_HOME", &rustup_home)
+            .env("RUSTUP_TOOLCHAIN", toolchain)
+            .env("PATH", &path);
+        execs
+    };
+    check("a")
+        .with_stderr_contains("[CHECKING] foo v0.0.1 ([ROOT]/foo)")
+        .with_stderr_contains("rustc a running")
+        .with_stderr_does_not_contain("rustc b running")
+        .run();
+    check("b")
+        .with_stderr_contains("[CHECKING] foo v0.0.1 ([ROOT]/foo)")
+        .with_stderr_contains("rustc b running")
+        .with_stderr_does_not_contain("rustc a running")
+        .run();
+    let log_after_short = fs::read_to_string(&rustup_log).unwrap();
+    assert_eq!(log_after_short, "a->a-test-host\nb->b-test-host\n");
+
+    // Passing an exact existing toolchain directory name must NOT invoke rustup.
+    check("a-test-host")
+        .with_stderr_does_not_contain("rustc b running")
+        .run();
+    let log_after_exact = fs::read_to_string(&rustup_log).unwrap();
+    assert_eq!(log_after_exact, "a->a-test-host\nb->b-test-host\n");
+}

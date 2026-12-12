@@ -97,7 +97,9 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
         )?;
         super::init_git();
 
-        exec.exec(gctx, subcommand_args)?;
+        let result = exec.exec(gctx, subcommand_args);
+        super::self_update::maybe_spawn(gctx);
+        result?;
     }
     Ok(())
 }

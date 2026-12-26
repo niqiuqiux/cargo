@@ -416,6 +416,9 @@ fn build_work(
         .env("RUSTC", &bcx.rustc().path)
         .env("RUSTDOC", &*bcx.gctx.rustdoc()?)
         .inherit_jobserver(&build_runner.jobserver);
+    if build_runner.admission.is_some() {
+        cmd.env(super::admission::ADMISSION_NESTED_ENV, "1");
+    }
 
     // Find all artifact dependencies and make their file and containing directory discoverable using environment variables.
     for (var, value) in artifact::get_env(build_runner, unit, dependencies)? {
@@ -559,7 +562,7 @@ fn build_work(
     let build_scripts = build_runner.build_scripts.get(unit).cloned();
     let json_messages = bcx.build_config.emit_json();
     let extra_verbose = bcx.gctx.extra_verbose();
-    let capture_rusage = bcx.capture_rusage();
+    let capture_rusage = build_runner.capture_rusage();
     let (prev_output, prev_script_out_dir) = prev_build_output(build_runner, unit);
     let metadata_hash = build_runner.get_run_build_script_metadata(unit);
 

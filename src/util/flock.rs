@@ -463,6 +463,27 @@ pub(crate) fn downgrade_to_shared(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Non-blocking counterpart to [`downgrade_to_shared`].
+///
+/// Returns `Err(TryLockError::WouldBlock)` without blocking if the OS cannot
+/// immediately replace/acquire the shared lock (for example, on BSD/macOS where
+/// `flock(LOCK_SH)` drops the exclusive lock before re-acquiring, or on Windows
+/// if another exclusive waiter conflicts with `LOCKFILE_FAIL_IMMEDIATELY`).
+pub(crate) fn try_downgrade_to_shared(file: &File) -> Result<(), TryLockError> {
+    imp::try_lock_shared(file)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFile;
+
+        // SAFETY: the handle is valid for the lifetime of `file`.
+        if unsafe { UnlockFile(file.as_raw_handle(), 0, 0, u32::MAX, u32::MAX) } == 0 {
+            return Err(TryLockError::Error(io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 pub fn is_on_nfs_mount(path: &Path) -> bool {
     use std::ffi::CString;
@@ -487,7 +508,7 @@ pub fn is_on_nfs_mount(_path: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn error_unsupported(err: &std::io::Error) -> bool {
+pub(crate) fn error_unsupported(err: &std::io::Error) -> bool {
     match err.raw_os_error() {
         // Unfortunately, depending on the target, these may or may not be the same.
         // For targets in which they are the same, the duplicate pattern causes a warning.
@@ -499,7 +520,7 @@ fn error_unsupported(err: &std::io::Error) -> bool {
 }
 
 #[cfg(windows)]
-fn error_unsupported(err: &std::io::Error) -> bool {
+pub(crate) fn error_unsupported(err: &std::io::Error) -> bool {
     use windows_sys::Win32::Foundation::ERROR_INVALID_FUNCTION;
     match err.raw_os_error() {
         Some(code) if code == ERROR_INVALID_FUNCTION as i32 => true,

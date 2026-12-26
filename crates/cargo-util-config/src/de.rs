@@ -231,11 +231,22 @@ impl<'de, 'reader> de::Deserializer<'de> for Deserializer<'reader> {
             .map_err(|e: ConfigError| e.with_key_context(&self.key, Some(definition)))
     }
 
+    fn deserialize_ignored_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: de::Visitor<'de>,
+    {
+        // Do not forward to `deserialize_any`: env-only table prefixes (e.g.
+        // `CARGO_BUILD_ADMISSION_MAX_JOBS=1` without a TOML table) make
+        // `deserialize_any` call `visitor.visit_some(self)`, which recurses
+        // infinitely with `serde::de::IgnoredAny`.
+        visitor.visit_unit()
+    }
+
     // These aren't really supported, yet.
     serde::forward_to_deserialize_any! {
         f32 f64 char str bytes
         byte_buf unit unit_struct
-        identifier ignored_any
+        identifier
     }
 }
 
@@ -850,5 +861,63 @@ where
         bool u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 char str string seq
         bytes byte_buf map struct option unit newtype_struct
         ignored_any unit_struct tuple_struct tuple enum identifier
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{AdmissionMaxJobsConfig, BuildAdmissionConfig, CargoBuildConfig};
+    use crate::{ConfigStore, Env};
+    use cargo_util::collections::HashMap;
+    use cargo_util_terminal::Shell;
+    use std::sync::Mutex;
+
+    #[test]
+    fn ignored_field_with_env_only_prefix_does_not_recurse() {
+        let shell = Mutex::new(Shell::new());
+        let config = ConfigStore::new();
+        let mut env_map = HashMap::default();
+        env_map.insert(
+            "CARGO_BUILD_ADMISSION_MAX_JOBS".to_string(),
+            "1".to_string(),
+        );
+        let env = Env::from_map(env_map);
+        let reader = ConfigReader::new(&shell).config(&config).env(&env);
+
+        let build = reader
+            .get::<CargoBuildConfig>(ConfigKey::from_parts(["build"]))
+            .expect("env-only ignored nested prefix must deserialize cleanly");
+        assert!(build.admission.is_none());
+
+        let admission = reader
+            .get::<Option<BuildAdmissionConfig>>(ConfigKey::from_parts(["build", "admission"]))
+            .expect("lazy admission config should still read env-only prefix")
+            .expect("admission config should be present");
+        assert!(matches!(
+            admission.max_jobs,
+            Some(AdmissionMaxJobsConfig::Integer(1))
+        ));
+    }
+
+    #[test]
+    fn ignored_field_skips_invalid_toml_subtree() {
+        let shell = Mutex::new(Shell::new());
+        let table: toml::Table = r#"
+            [build.admission]
+            max-jobs = true
+            max-memory-percent = "not-an-int"
+        "#
+        .parse()
+        .unwrap();
+        let cv = CV::from_toml(Definition::builtin(), toml::Value::Table(table)).unwrap();
+        let config = ConfigStore::from_table_value(cv).unwrap();
+        let env = Env::new();
+        let reader = ConfigReader::new(&shell).config(&config).env(&env);
+
+        let build = reader
+            .get::<CargoBuildConfig>(ConfigKey::from_parts(["build"]))
+            .expect("ignored field must skip invalid TOML values");
+        assert!(build.admission.is_none());
     }
 }

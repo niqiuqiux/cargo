@@ -12,6 +12,7 @@
 
 use cargo_util::collections::HashMap;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::str::FromStr;
 use std::{fmt, hash};
@@ -639,6 +640,128 @@ pub struct CargoBuildConfig {
     pub build_std: Option<BuildStdConfig>,
     /// Automatic garbage collection of stale build units in the build-dir.
     pub gc: Option<BuildDirGcConfig>,
+    /// Cross-process global concurrency and memory admission control.
+    ///
+    /// Lazily deserialized by the admission controller after checking
+    /// `CARGO_FORK_ISOLATED=1` so isolated builds are unaffected by invalid
+    /// `[build.admission]` values.
+    #[serde(default, deserialize_with = "deserialize_ignored_option")]
+    pub admission: Option<BuildAdmissionConfig>,
+}
+
+fn deserialize_ignored_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    let _ = de::IgnoredAny::deserialize(deserializer)?;
+    Ok(None)
+}
+
+/// Configuration for `build.admission.max-jobs`: an integer in `1..=256`,
+/// `"auto"`, or `"default"`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum AdmissionMaxJobsConfig {
+    Integer(i32),
+    String(String),
+}
+
+impl<'de> Deserialize<'de> for AdmissionMaxJobsConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        UntaggedEnumVisitor::new()
+            .i32(|int| Ok(AdmissionMaxJobsConfig::Integer(int)))
+            .string(|string| Ok(AdmissionMaxJobsConfig::String(string.to_owned())))
+            .deserialize(deserializer)
+    }
+}
+
+#[cfg(feature = "unstable-schema")]
+impl schemars::JsonSchema for AdmissionMaxJobsConfig {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("AdmissionMaxJobsConfig")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Maximum concurrent Dirty build jobs (`1..=256`, `\"auto\"`, or `\"default\"`).",
+            "anyOf": [
+                {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 256
+                },
+                {
+                    "type": "string",
+                    "enum": ["auto", "default"]
+                }
+            ]
+        })
+    }
+}
+
+/// Configuration for cross-process global concurrency and memory admission.
+///
+/// ```toml
+/// [build.admission]
+/// enabled = true
+/// max-jobs = "auto"
+/// memory = true
+/// min-free-memory = "auto"
+/// max-memory-percent = 85
+/// default-unit-memory = "512 MiB"
+///
+/// [build.admission.package.game]
+/// memory = "5 GiB"
+/// ```
+#[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Deserialize, Serialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct BuildAdmissionConfig {
+    /// Whether cross-process admission control is enabled. Defaults to `true`
+    /// unless fork defaults are disabled (`CARGO_FORK_ISOLATED=1`).
+    pub enabled: Option<bool>,
+    /// Maximum number of concurrent participating Dirty build jobs across Cargo
+    /// processes sharing the admission domain (`1..=256`, `"auto"`, or
+    /// `"default"` for host parallelism clamped to `1..=256`).
+    pub max_jobs: Option<AdmissionMaxJobsConfig>,
+    /// Whether memory admission and peak-RSS learning are enabled. Defaults to
+    /// `true`; set `false` for CPU-slot-only admission.
+    pub memory: Option<bool>,
+    /// Minimum available system/cgroup memory headroom to retain before
+    /// admitting additional concurrent jobs (`"auto"` = 10% of effective total
+    /// memory clamped to `256 MiB..=4 GiB` and capped at `25%` of total,
+    /// `"none"` or `"0"` disables the floor while keeping the live
+    /// estimate-vs-available check, or an explicit size using decimal
+    /// B/kB/MB/GB or binary kiB/MiB/GiB).
+    pub min_free_memory: Option<String>,
+    /// Maximum percentage (`1..=100`) of effective total memory that
+    /// concurrent reserved jobs may claim together. Defaults to `85`.
+    #[cfg_attr(feature = "unstable-schema", schemars(range(min = 1, max = 100)))]
+    pub max_memory_percent: Option<u32>,
+    /// Fallback peak RSS estimate for unseen compile units: dependency
+    /// build/test targets use `1x`, local workspace build/test targets use
+    /// `2x`, local workspace check units use `1x`, dependency check units use
+    /// `1/2`, and build script runs use `1/4`. Accepts decimal (B/kB/MB/GB) or
+    /// binary (kiB/MiB/GiB) units; defaults to `"512 MiB"`.
+    pub default_unit_memory: Option<String>,
+    /// Optional per-package cold-start / minimum memory estimates keyed by
+    /// package name (e.g. `[build.admission.package.game] memory = "5 GiB"`).
+    pub package: Option<BTreeMap<String, BuildAdmissionPackageConfig>>,
+}
+
+/// Per-package memory override under `[build.admission.package.<name>]`.
+#[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Deserialize, Serialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct BuildAdmissionPackageConfig {
+    /// Expected peak RSS for build/test units of this package (decimal
+    /// B/kB/MB/GB or binary kiB/MiB/GiB). Acts as the cold-start estimate and
+    /// minimum floor for this package's build/test units (check units use `1/2`
+    /// and build script runs use `1/4`).
+    pub memory: Option<String>,
 }
 
 /// Configuration for automatic build-dir garbage collection.

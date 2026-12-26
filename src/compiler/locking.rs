@@ -50,7 +50,7 @@ pub enum UnitAccess {
 }
 
 #[expect(clippy::disallowed_methods, reason = "fork-only lock wait knob")]
-fn lock_reuse_timeout() -> Duration {
+pub(crate) fn lock_reuse_timeout() -> Duration {
     std::env::var("CARGO_LOCK_REUSE_TIMEOUT_MS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -59,12 +59,71 @@ fn lock_reuse_timeout() -> Duration {
 }
 
 #[expect(clippy::disallowed_methods, reason = "fork-only lock wait knob")]
-fn lock_wait_timeout(reuse_timeout: Duration) -> Duration {
+pub(crate) fn lock_wait_timeout(reuse_timeout: Duration) -> Duration {
     std::env::var("CARGO_LOCK_WAIT_TIMEOUT_MS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or_else(|| DEFAULT_LOCK_WAIT_TIMEOUT.max(reuse_timeout))
+}
+
+/// Non-blocking unit-lock specification attached to a dirty [`Job`] so
+/// `DrainState` can probe unit readiness immediately after acquiring an
+/// admission permit — before committing worker threads, jobserver tokens, or
+/// `"Compiling"` status.
+#[derive(Clone)]
+pub struct UnitLockSpec {
+    pub lock: LockKey,
+    pub reuse: Option<(
+        std::sync::Arc<Mutex<UnitAccess>>,
+        std::sync::Arc<dyn Fn() -> ReuseStatus + Send + Sync>,
+    )>,
+}
+
+/// RAII guard for an exclusive unit lock pre-acquired by `DrainState` before
+/// spawning a Dirty worker. Dropping while armed immediately unlocks the file
+/// on pre-spawn errors, compilation failures, or panics.
+pub struct PreAcquiredExclusive {
+    lock_manager: std::sync::Arc<LockManager>,
+    lock: LockKey,
+    active: bool,
+}
+
+impl PreAcquiredExclusive {
+    /// Disarms the guard after the lock has been successfully downgraded to a
+    /// shared lock.
+    pub fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PreAcquiredExclusive {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.lock_manager.unlock(&self.lock);
+        }
+    }
+}
+
+/// Outcome of a single non-blocking unit-lock probe performed by `DrainState`.
+pub enum UnitReadiness {
+    /// Exclusive lock is now held by this Cargo (and `UnitAccess` is set to
+    /// `ExclusiveBuild` if shared); run dirty work holding both the guard and
+    /// admission permit.
+    ExclusiveAcquired(PreAcquiredExclusive),
+    /// Shared lock is now held and `check_reuse` verified compatibility
+    /// (including post-downgrade revalidation); caller should drop the
+    /// admission permit and run the reuse path.
+    SharedReuse,
+    /// Unit lock is contended (or post-downgrade revalidation detected a
+    /// concurrent replacement). Neither exclusive nor shared lock is held;
+    /// caller must drop the admission permit and defer this unit.
+    Contended {
+        /// Present when no writer held the exclusive lock, yet the unit on disk
+        /// was `NotReady` or `NotReusable(reason)` (counts toward
+        /// `not_reusable_timeout`).
+        stalled_reason: Option<&'static str>,
+    },
 }
 
 /// Name of the sibling GC lock file for a unit directory `<hash>` inside
@@ -307,6 +366,114 @@ impl LockManager {
             }
         }
         Ok(retained)
+    }
+
+    /// Single non-blocking unit-readiness probe used by `DrainState` when
+    /// cross-process admission is active. Never sleeps and never holds an
+    /// exclusive lock on `Contended`, allowing the scheduler to immediately
+    /// drop the admission permit and release unused jobserver capacity.
+    #[instrument(skip(self, spec))]
+    pub fn try_acquire_unit_nonblocking(
+        self: &std::sync::Arc<Self>,
+        spec: &UnitLockSpec,
+    ) -> CargoResult<UnitReadiness> {
+        let locks = self.locks.read().unwrap();
+        let Some(lock) = locks.get(&spec.lock) else {
+            bail!("lock was not found in lock manager: {}", spec.lock);
+        };
+        let file = lock.file();
+        match flock::try_lock_exclusive(file) {
+            Ok(()) => {
+                let mut guard = FileUnlockGuard { file, active: true };
+                if let Some((access, check_reuse)) = &spec.reuse {
+                    match check_reuse() {
+                        ReuseStatus::Reusable => {
+                            match flock::try_downgrade_to_shared(file) {
+                                Ok(()) => {
+                                    guard.active = false;
+                                }
+                                Err(TryLockError::WouldBlock) => {
+                                    // `guard` unlocks `file` if our exclusive lock is still held.
+                                    tracing::trace!(
+                                        "{} contended during non-blocking downgrade, deferring",
+                                        spec.lock
+                                    );
+                                    return Ok(UnitReadiness::Contended {
+                                        stalled_reason: None,
+                                    });
+                                }
+                                Err(TryLockError::Error(err)) => {
+                                    return Err(err.into());
+                                }
+                            }
+                            if check_reuse() == ReuseStatus::Reusable {
+                                *access.lock().unwrap() = UnitAccess::SharedReuse;
+                                tracing::trace!(
+                                    "reusing {} after acquiring exclusive lock",
+                                    spec.lock
+                                );
+                                return Ok(UnitReadiness::SharedReuse);
+                            }
+                            flock::unlock(file)?;
+                            tracing::trace!(
+                                "{} changed during non-atomic downgrade, deferring",
+                                spec.lock
+                            );
+                            return Ok(UnitReadiness::Contended {
+                                stalled_reason: None,
+                            });
+                        }
+                        ReuseStatus::NotReady => {
+                            tracing::trace!("building {} (not ready)", spec.lock);
+                        }
+                        ReuseStatus::NotReusable(reason) => {
+                            tracing::trace!("building {} (not reusable: {reason})", spec.lock);
+                        }
+                    }
+                    *access.lock().unwrap() = UnitAccess::ExclusiveBuild;
+                }
+                guard.active = false;
+                Ok(UnitReadiness::ExclusiveAcquired(PreAcquiredExclusive {
+                    lock_manager: std::sync::Arc::clone(self),
+                    lock: spec.lock.clone(),
+                    active: true,
+                }))
+            }
+            Err(TryLockError::WouldBlock) => {
+                let Some((access, check_reuse)) = &spec.reuse else {
+                    return Ok(UnitReadiness::Contended {
+                        stalled_reason: None,
+                    });
+                };
+                match flock::try_lock_shared(file) {
+                    Ok(()) => match check_reuse() {
+                        ReuseStatus::Reusable => {
+                            *access.lock().unwrap() = UnitAccess::SharedReuse;
+                            tracing::trace!("reusing {}", spec.lock);
+                            Ok(UnitReadiness::SharedReuse)
+                        }
+                        status => {
+                            flock::unlock(file)?;
+                            let reason = match status {
+                                ReuseStatus::NotReady => {
+                                    "unit remained incomplete while no builder held the exclusive lock"
+                                }
+                                ReuseStatus::NotReusable(r) => r,
+                                ReuseStatus::Reusable => unreachable!(),
+                            };
+                            Ok(UnitReadiness::Contended {
+                                stalled_reason: Some(reason),
+                            })
+                        }
+                    },
+                    Err(TryLockError::WouldBlock) => Ok(UnitReadiness::Contended {
+                        stalled_reason: None,
+                    }),
+                    Err(TryLockError::Error(e)) => Err(e.into()),
+                }
+            }
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
     }
 
     #[instrument(skip(self))]
@@ -680,5 +847,108 @@ mod tests {
         drop(third_reader);
         drop(manager);
         std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn nonblocking_unit_probe_handles_contention_reuse_and_downgrade_race() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let td = tempfile::tempdir().unwrap();
+        let unit_dir = td.path().join("unit");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        let gctx = GlobalContext::default().unwrap();
+        let fs = Filesystem::new(unit_dir.clone());
+        let lock_path = unit_dir.join(".lock");
+
+        let manager = Arc::new(LockManager::new());
+        let key = LockKey(lock_path);
+        let our_lock = fs.open_ro_shared_create(".lock", &gctx, "ours").unwrap();
+        flock::unlock(our_lock.file()).unwrap();
+        manager.locks.write().unwrap().insert(key.clone(), our_lock);
+
+        // 1. Peer holds shared lock while unit is NotReusable => Contended with
+        //    stalled_reason, and neither lock is retained.
+        let peer_shared = fs.open_ro_shared_create(".lock", &gctx, "peer").unwrap();
+        let access = Arc::new(Mutex::new(UnitAccess::Pending));
+        let spec_not_reusable = UnitLockSpec {
+            lock: key.clone(),
+            reuse: Some((
+                Arc::clone(&access),
+                Arc::new(|| ReuseStatus::NotReusable("env mismatch")),
+            )),
+        };
+        match manager
+            .try_acquire_unit_nonblocking(&spec_not_reusable)
+            .unwrap()
+        {
+            UnitReadiness::Contended { stalled_reason } => {
+                assert_eq!(stalled_reason, Some("env mismatch"));
+            }
+            _ => panic!("expected Contended while peer holds shared lock"),
+        }
+
+        // 2. Peer holds shared lock while unit IS Reusable => SharedReuse.
+        let spec_reusable = UnitLockSpec {
+            lock: key.clone(),
+            reuse: Some((Arc::clone(&access), Arc::new(|| ReuseStatus::Reusable))),
+        };
+        assert!(matches!(
+            manager.try_acquire_unit_nonblocking(&spec_reusable).unwrap(),
+            UnitReadiness::SharedReuse
+        ));
+        assert_eq!(*access.lock().unwrap(), UnitAccess::SharedReuse);
+        manager.unlock(&key).unwrap();
+        drop(peer_shared);
+
+        // 3. Simulated non-atomic downgrade race: first `check_reuse` returns
+        //    `Reusable`, post-downgrade revalidation returns `NotReady` =>
+        //    returns `Contended` and leaves the lock UNLOCKED.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cl = Arc::clone(&calls);
+        let access2 = Arc::new(Mutex::new(UnitAccess::Pending));
+        let spec_race = UnitLockSpec {
+            lock: key.clone(),
+            reuse: Some((
+                Arc::clone(&access2),
+                Arc::new(move || {
+                    if calls_cl.fetch_add(1, Ordering::SeqCst) == 0 {
+                        ReuseStatus::Reusable
+                    } else {
+                        ReuseStatus::NotReady
+                    }
+                }),
+            )),
+        };
+        assert!(matches!(
+            manager.try_acquire_unit_nonblocking(&spec_race).unwrap(),
+            UnitReadiness::Contended {
+                stalled_reason: None
+            }
+        ));
+        // Prove lock was unlocked after failed revalidation: another exclusive
+        // lock succeeds immediately.
+        let other_ex = fs.try_open_rw_exclusive_create(".lock").unwrap();
+        assert!(other_ex.is_some());
+        drop(other_ex);
+
+        // 4. Uncontended non-reusable unit => ExclusiveAcquired with RAII guard
+        //    that unlocks automatically on drop unless disarmed.
+        let spec_ex = UnitLockSpec {
+            lock: key.clone(),
+            reuse: Some((
+                Arc::clone(&access2),
+                Arc::new(|| ReuseStatus::NotReady),
+            )),
+        };
+        let guard = match manager.try_acquire_unit_nonblocking(&spec_ex).unwrap() {
+            UnitReadiness::ExclusiveAcquired(g) => g,
+            _ => panic!("expected ExclusiveAcquired"),
+        };
+        assert!(fs.try_open_ro_shared_create(".lock").unwrap().is_none());
+        drop(guard);
+        assert!(fs.try_open_ro_shared_create(".lock").unwrap().is_some());
     }
 }

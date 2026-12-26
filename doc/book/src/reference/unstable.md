@@ -184,7 +184,7 @@ does not change the value of `availability`.
 
 An unavailable package version's `.crate` file is not served. The endpoint should
 respond 404 and serve a body explaining the status and linking to a webpage about
-the crate's status and/or registry policies. The body should not not name an 
+the crate's status and/or registry policies. The body should not not name an
 alternative  download location.
 
 When a period of unavailability ends, the registry restores the author's requested

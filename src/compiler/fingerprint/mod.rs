@@ -392,7 +392,7 @@ use std::hash::{self, Hash, Hasher};
 use std::io::{self};
 use std::ops::Not;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -402,6 +402,7 @@ use cargo_util::collections::HashMap;
 use cargo_util::paths;
 use cargo_util_schemas::manifest::TomlTrimPaths;
 use filetime::FileTime;
+use portable_atomic::AtomicU64;
 use serde::de;
 use serde::ser;
 use serde::{Deserialize, Serialize};
@@ -2250,7 +2251,7 @@ fn find_changed_env<'a>(
     Ok(None)
 }
 
-/// Clears the fingerprint of `unit` as [`prepare_target`] does without
+/// Clears the fingerprint of `unit` as [`prepare_target_with_access`] does without
 /// fine-grained locking. Call it only with the unit's exclusive lock held,
 /// right before building it.
 pub fn clear_fingerprint(loc: &Path) -> CargoResult<()> {

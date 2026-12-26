@@ -67,7 +67,7 @@ pub(crate) fn lock_wait_timeout(reuse_timeout: Duration) -> Duration {
         .unwrap_or_else(|| DEFAULT_LOCK_WAIT_TIMEOUT.max(reuse_timeout))
 }
 
-/// Non-blocking unit-lock specification attached to a dirty [`Job`] so
+/// Non-blocking unit-lock specification attached to a dirty [`super::Job`] so
 /// `DrainState` can probe unit readiness immediately after acquiring an
 /// admission permit — before committing worker threads, jobserver tokens, or
 /// `"Compiling"` status.

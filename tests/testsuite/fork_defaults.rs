@@ -2884,9 +2884,17 @@ fn shared_build_script_runs_exclusively_and_reuses_output() {
         .map(|e| e.path())
         .find(|d| d.join("build/script/out").is_dir())
         .expect("expected RunCustomBuild unit dir for scripted");
-    let script_lock_str = script_run_unit.join(".lock").display().to_string();
+    // Windows accepts both separators; Cargo paths and read_dir paths can
+    // spell the same lock differently.
+    let script_lock_str = script_run_unit
+        .join(".lock")
+        .display()
+        .to_string()
+        .replace('\\', "/");
     assert!(
-        combined_logs.contains(&format!("reusing {script_lock_str}")),
+        combined_logs
+            .replace('\\', "/")
+            .contains(&format!("reusing {script_lock_str}")),
         "expected RunCustomBuild unit `{script_lock_str}` to hit SharedReuse in trace logs:\n{combined_logs}"
     );
 
@@ -3131,7 +3139,11 @@ fn test_execution_survives_same_unit_overwrite_via_snapshot() {
                     let path = entry.path();
                     let name = entry.file_name();
                     let Some(s) = name.to_str() else { continue };
-                    if s.starts_with("z_second-") && !s.ends_with(".d") && path.is_file() {
+                    let executable_extension = if cfg!(windows) { Some("exe") } else { None };
+                    if s.starts_with("z_second-")
+                        && path.extension().and_then(|ext| ext.to_str()) == executable_extension
+                        && path.is_file()
+                    {
                         found.push(path);
                     }
                 }

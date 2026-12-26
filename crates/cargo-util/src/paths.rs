@@ -1,7 +1,5 @@
 //! Various utilities for working with files and paths.
 
-use anyhow::{Context, Result};
-use filetime::FileTime;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -9,6 +7,9 @@ use std::io;
 use std::io::prelude::*;
 use std::iter;
 use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result};
+use filetime::FileTime;
 use tempfile::Builder as TempFileBuilder;
 
 /// Joins paths into a string suitable for the `PATH` environment variable.
@@ -247,6 +248,7 @@ pub fn write_if_changed<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) ->
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false) // for the change detection
             .open(&path)?;
         let mut orig = Vec::new();
         f.read_to_end(&mut orig)?;
@@ -265,11 +267,7 @@ pub fn write_if_changed<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) ->
 /// contents.
 pub fn append(path: &Path, contents: &[u8]) -> Result<()> {
     (|| -> Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .append(true)
-            .create(true)
-            .open(path)?;
+        let mut f = OpenOptions::new().append(true).create(true).open(path)?;
 
         f.write_all(contents)?;
         Ok(())
@@ -590,12 +588,26 @@ where
     }
 }
 
-fn set_not_readonly(p: &Path) -> io::Result<bool> {
+/// Makes a path writable, returning whether its permissions changed.
+pub fn set_not_readonly(p: &Path) -> io::Result<bool> {
     let mut perms = p.metadata()?.permissions();
-    if !perms.readonly() {
-        return Ok(false);
+    #[cfg(unix)]
+    {
+        // Ensure only the owner's write bit is added unlike `set_readonly(false)`
+        use std::os::unix::fs::PermissionsExt;
+        if perms.mode() & 0o200 != 0 {
+            return Ok(false);
+        }
+        perms.set_mode(perms.mode() | 0o200);
     }
-    perms.set_readonly(false);
+    #[cfg(not(unix))]
+    {
+        if !perms.readonly() {
+            return Ok(false);
+        }
+        #[expect(clippy::permissions_set_readonly_false, reason = "only affects unix")]
+        perms.set_readonly(false);
+    }
     fs::set_permissions(p, perms)?;
     Ok(true)
 }
@@ -641,37 +653,7 @@ fn _link_or_copy(src: &Path, dst: &Path) -> Result<()> {
         };
         symlink(src, dst)
     } else {
-        if cfg!(target_os = "macos") {
-            // There seems to be a race condition with APFS when hard-linking
-            // binaries. Gatekeeper does not have signing or hash information
-            // stored in kernel when running the process. Therefore killing it.
-            // This problem does not appear when copying files as kernel has
-            // time to process it. Note that: fs::copy on macos is using
-            // CopyOnWrite (syscall fclonefileat) which should be as fast as
-            // hardlinking. See these issues for the details:
-            //
-            // * https://github.com/rust-lang/cargo/issues/7821
-            // * https://github.com/rust-lang/cargo/issues/10060
-            fs::copy(src, dst).map_or_else(
-                |e| {
-                    if e.raw_os_error()
-                        .map_or(false, |os_err| os_err == 35 /* libc::EAGAIN */)
-                    {
-                        tracing::info!("copy failed {e:?}. falling back to fs::hard_link");
-
-                        // Working around an issue copying too fast with zfs (probably related to
-                        // https://github.com/openzfsonosx/zfs/issues/809)
-                        // See https://github.com/rust-lang/cargo/issues/13838
-                        fs::hard_link(src, dst)
-                    } else {
-                        Err(e)
-                    }
-                },
-                |_| Ok(()),
-            )
-        } else {
-            fs::hard_link(src, dst)
-        }
+        fs::hard_link(src, dst)
     };
     link_result
         .or_else(|err| {
@@ -829,6 +811,7 @@ fn exclude_from_content_indexing(path: &Path) {
     {
         use std::iter::once;
         use std::os::windows::prelude::OsStrExt;
+
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, GetFileAttributesW, SetFileAttributesW,
         };
@@ -853,9 +836,10 @@ fn exclude_from_time_machine_and_cloud_sync(_: &Path) {}
 #[cfg(target_os = "macos")]
 /// Marks files or directories as excluded from Time Machine and iCloud Drive on macOS
 fn exclude_from_time_machine_and_cloud_sync(path: &Path) {
+    use std::ptr;
+
     use core_foundation::base::TCFType;
     use core_foundation::{number, string, url};
-    use std::ptr;
 
     let path = match url::CFURL::from_path(path, false) {
         Some(url) => url,
@@ -890,6 +874,8 @@ fn exclude_from_time_machine_and_cloud_sync(path: &Path) {
 mod tests {
     use super::join_paths;
     use super::normalize_path;
+    #[cfg(unix)]
+    use super::set_not_readonly;
     use super::write;
     use super::write_atomic;
 
@@ -924,6 +910,20 @@ mod tests {
             let actual = normalize_path(std::path::Path::new(input));
             assert_eq!(actual, std::path::Path::new(expected), "input: {input}");
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn set_not_readonly_only_adds_owner_write() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o544)).unwrap();
+
+        assert!(set_not_readonly(path).unwrap());
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o744);
+        assert!(!set_not_readonly(path).unwrap());
     }
 
     #[test]
@@ -1063,9 +1063,10 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn test_remove_symlink_dir() {
-        use super::*;
         use std::fs;
         use std::os::windows::fs::symlink_dir;
+
+        use super::*;
 
         let tmpdir = tempfile::tempdir().unwrap();
         let dir_path = tmpdir.path().join("testdir");
@@ -1086,9 +1087,10 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn test_remove_symlink_file() {
-        use super::*;
         use std::fs;
         use std::os::windows::fs::symlink_file;
+
+        use super::*;
 
         let tmpdir = tempfile::tempdir().unwrap();
         let file_path = tmpdir.path().join("testfile");

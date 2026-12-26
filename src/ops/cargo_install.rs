@@ -1,9 +1,18 @@
-use cargo_util::collections::HashMap;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{env, fmt, fs};
+
+use anyhow::{Context as _, bail};
+use cargo_util::collections::HashMap;
+use cargo_util::paths;
+use cargo_util_schemas::core::PartialVersion;
+use cargo_util_terminal::report::Level;
+use itertools::Itertools;
+use semver::VersionReq;
+use tempfile::Builder as TempFileBuilder;
+use tracing::debug;
 
 use crate::compiler::{CompileKind, DefaultExecutor, Executor, UnitOutput};
 use crate::context::FeatureUnification;
@@ -15,15 +24,6 @@ use crate::util::errors::CargoResult;
 use crate::util::{Filesystem, GlobalContext, Rustc};
 use crate::workspace::{Dependency, Edition, Package, PackageId, SourceId, Target, Workspace};
 use crate::{drop_println, ops};
-
-use anyhow::{Context as _, bail};
-use cargo_util::paths;
-use cargo_util_schemas::core::PartialVersion;
-use cargo_util_terminal::report::Level;
-use itertools::Itertools;
-use semver::VersionReq;
-use tempfile::Builder as TempFileBuilder;
-use tracing::debug;
 
 struct Transaction {
     bins: Vec<PathBuf>,
@@ -713,7 +713,7 @@ Consider enabling some of the needed features by passing, e.g., `--features=\"{e
 
 pub fn install(
     gctx: &GlobalContext,
-    root: Option<&str>,
+    root: Filesystem,
     krates: Vec<(String, Option<VersionReq>)>,
     source_id: SourceId,
     from_cwd: bool,
@@ -722,7 +722,6 @@ pub fn install(
     no_track: bool,
     dry_run: bool,
 ) -> CargoResult<()> {
-    let root = resolve_root(root, gctx)?;
     // Normalize to absolute path for consistency throughout.
     // See: https://github.com/rust-lang/cargo/issues/16023
     let dst = root.join("bin").into_path_unlocked();
@@ -945,9 +944,8 @@ fn make_ws_rustc_target<'gctx>(
 }
 
 /// Display a list of installed binaries.
-pub fn install_list(dst: Option<&str>, gctx: &GlobalContext) -> CargoResult<()> {
-    let root = resolve_root(dst, gctx)?;
-    let tracker = InstallTracker::load(gctx, &root)?;
+pub fn install_list(root: &Filesystem, gctx: &GlobalContext) -> CargoResult<()> {
+    let tracker = InstallTracker::load(gctx, root)?;
     for (k, v) in tracker.all_installed_bins() {
         drop_println!(gctx, "{}:", k);
         for bin in v {

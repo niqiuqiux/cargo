@@ -1,13 +1,13 @@
-use cargo_util::collections::HashMap;
 use std::fmt;
 use std::fmt::Debug;
 
+use cargo_util::collections::HashMap;
+use cargo_util_terminal::Shell;
 use serde::Serialize;
 
 use super::*;
 use crate::compiler::UnitIndex;
 use crate::context::FingerprintMethod;
-use cargo_util_terminal::Shell;
 
 /// Tells a better story of why a build is considered "dirty" that leads
 /// to a recompile. Usually constructed via [`Fingerprint::compare`].
@@ -84,6 +84,8 @@ pub enum DirtyReason {
     Forced,
     /// First time to build something.
     FreshBuild,
+    #[serde(other)]
+    Unknown,
 }
 
 trait ShellExt {
@@ -252,9 +254,9 @@ impl DirtyReason {
                         )
                     }
                     StaleItem::ChangedFile {
+                        reference_mtime,
                         stale,
                         stale_mtime,
-                        reference_mtime,
                         ..
                     } => {
                         let file = stale.trim_prefix(root);
@@ -327,6 +329,7 @@ impl DirtyReason {
                     unreachable!()
                 }
             },
+            DirtyReason::Unknown => s.dirty_because(unit, "stale, unknown reason"),
             DirtyReason::NothingObvious => {
                 // See comment in fingerprint compare method.
                 s.dirty_because(unit, "the fingerprint comparison turned up nothing obvious")
@@ -341,10 +344,11 @@ impl DirtyReason {
 // In the future we might decouple this from the actual log message schema.
 #[cfg(test)]
 mod json_schema {
-    use super::*;
     use snapbox::IntoData;
     use snapbox::assert_data_eq;
     use snapbox::str;
+
+    use super::*;
 
     fn to_json<T: Serialize>(value: &T) -> String {
         serde_json::to_string_pretty(value).unwrap()

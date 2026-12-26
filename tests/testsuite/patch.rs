@@ -2,11 +2,12 @@
 
 use std::fs;
 
-use crate::prelude::*;
 use cargo_test_support::git;
 use cargo_test_support::paths;
 use cargo_test_support::registry::{self, Package};
 use cargo_test_support::{basic_manifest, project, str};
+
+use crate::prelude::*;
 
 #[cargo_test]
 fn replace() {
@@ -3072,7 +3073,7 @@ fn can_update_with_alt_reg() {
 [UPDATING] `alternative` index
 [UPDATING] `dummy-registry` index
 [LOCKING] 0 packages to highest compatible versions
-[NOTE] pass `--verbose` to see 1 unchanged dependencies behind latest
+[NOTE] pass `--verbose` to see 1 unchanged dependency behind latest
 
 "#]])
         .run();

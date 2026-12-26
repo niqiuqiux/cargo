@@ -1,18 +1,13 @@
 //! [`BuildRunner`] is the mutable state used during the build process.
 
-use cargo_util::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::compiler::admission::AdmissionController;
-use crate::compiler::compilation::{self, UnitOutput};
-use crate::compiler::locking::LockManager;
-use crate::compiler::{self, Unit, UserIntent, artifact};
-use crate::util::FileLock;
-use crate::util::cache_lock::CacheLockMode;
-use crate::util::errors::CargoResult;
-use crate::workspace::PackageId;
 use anyhow::{Context as _, bail};
+use cargo_util::collections::{HashMap, HashSet};
 use cargo_util::paths;
 use cargo_util_terminal::report::{Level, Message};
 use filetime::FileTime;
@@ -28,9 +23,17 @@ use super::lto::Lto;
 use super::unit_graph::UnitDep;
 use super::unused_deps::UnusedDepState;
 use super::{BuildContext, Compilation, CompileKind, CompileMode, Executor, FileFlavor};
+use crate::compiler::compilation::{self, UnitOutput};
+use crate::compiler::locking::LockManager;
+use crate::compiler::{self, Unit, UserIntent, artifact};
+use crate::util::FileLock;
+use crate::util::cache_lock::CacheLockMode;
+use crate::util::errors::CargoResult;
+use crate::workspace::PackageId;
 
 mod compilation_files;
 use self::compilation_files::CompilationFiles;
+
 pub use self::compilation_files::{Metadata, OutputFile, UnitHash};
 
 /// Collection of all the stuff that is needed to perform a build.
@@ -56,6 +59,9 @@ pub struct BuildRunner<'a, 'gctx> {
     pub mtime_cache: HashMap<PathBuf, FileTime>,
     /// Cache of file checksums to reduce filesystem reads.
     pub checksum_cache: HashMap<PathBuf, Checksum>,
+    /// Cache of canonical path aliases used by path remapping.
+    /// Assumes path resolution remains stable during the build.
+    pub(super) canonical_path_alias_cache: RefCell<HashMap<PathBuf, Option<PathBuf>>>,
     /// A set used to track which units have been compiled.
     /// A unit may appear in the job graph multiple times as a dependency of
     /// multiple packages, but it only needs to run once.
@@ -103,6 +109,9 @@ pub struct BuildRunner<'a, 'gctx> {
     /// Path packages whose units are keyed by their files' content, so all
     /// checkouts of a repository share them.
     pub shared_units: Option<super::shared_units::SharedUnits>,
+    /// The hashes of the unit outputs (not the individual objects) that were used
+    /// during the build.
+    pub object_storage_outputs: BTreeSet<String>,
 
     /// Shared process environment snapshot cloned once per build for worker-
     /// thread reuse checks (`built_elsewhere` / `custom_build_built_elsewhere`).
@@ -142,12 +151,13 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             bcx,
             compilation: Compilation::new(bcx)?,
             build_script_outputs: Arc::new(Mutex::new(BuildScriptOutputs::default())),
+            build_explicit_deps: HashMap::default(),
             fingerprints: HashMap::default(),
             mtime_cache: HashMap::default(),
             checksum_cache: HashMap::default(),
+            canonical_path_alias_cache: RefCell::default(),
             compiled: HashSet::default(),
             build_scripts: HashMap::default(),
-            build_explicit_deps: HashMap::default(),
             jobserver,
             primary_packages: HashSet::default(),
             files: None,
@@ -159,6 +169,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             lock_manager: Arc::new(LockManager::new()),
             admission,
             shared_units: None,
+            object_storage_outputs: BTreeSet::new(),
             env_snapshot: Arc::new(bcx.gctx.env_snapshot()),
             _checkout_lock: None,
             _project_lock: None,
@@ -325,8 +336,8 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             // Collect information for `rustdoc --test`.
             if unit.mode.is_doc_test() {
                 let mut unstable_opts = false;
-                let mut args = compiler::extern_args(&self, unit, &mut unstable_opts)?;
-                args.extend(compiler::lib_search_paths(&self, unit)?);
+                let mut args = compiler::extern_args(&self, unit, None, &mut unstable_opts)?;
+                args.extend(compiler::lib_search_paths(&self, unit, None)?);
                 args.extend(compiler::lto_args(&self, unit));
                 args.extend(compiler::features_args(unit));
                 args.extend(compiler::check_cfg_args(unit));
@@ -431,10 +442,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 if !src.is_file() {
                     continue;
                 }
-                let file_name = src
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("test");
+                let file_name = src.file_name().and_then(|n| n.to_str()).unwrap_or("test");
                 let rel = format!("bins/{idx}-{file_name}");
                 let dst = staged_dir.join(&rel);
                 if std::fs::hard_link(src, &dst).is_err() {
@@ -539,9 +547,8 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                                             .file_name()
                                             .and_then(|n| n.to_str())
                                             .unwrap_or("lib");
-                                        let rel = PathBuf::from(format!(
-                                            "doctest-extern/{id}/{fname}"
-                                        ));
+                                        let rel =
+                                            PathBuf::from(format!("doctest-extern/{id}/{fname}"));
                                         let dst = staged_dir.join(&rel);
                                         if let Some(parent) = dst.parent() {
                                             cargo_util::paths::create_dir_all(parent)?;
@@ -822,7 +829,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         self.record_units_requiring_metadata();
         self.shared_units = super::shared_units::SharedUnits::new(self.bcx)?;
 
-        let files = CompilationFiles::new(self, host_layout, targets);
+        let files = CompilationFiles::new(self, host_layout, targets)?;
         self.files = Some(files);
         Ok(())
     }
@@ -1183,7 +1190,10 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
 /// never substitute a partial snapshot for the original search path.
 fn copy_dir_for_snapshot(src: &Path, dst: &Path, remaining_depth: usize) -> CargoResult<bool> {
     if remaining_depth == 0 {
-        anyhow::bail!("snapshot copy exceeded maximum directory depth at {}", src.display());
+        anyhow::bail!(
+            "snapshot copy exceeded maximum directory depth at {}",
+            src.display()
+        );
     }
     let mut copied_any = false;
     for entry in std::fs::read_dir(src)? {

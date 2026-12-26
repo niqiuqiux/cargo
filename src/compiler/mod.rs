@@ -48,6 +48,7 @@ mod lto;
 mod output_depinfo;
 mod output_sbom;
 pub mod rustdoc;
+pub(crate) mod shared_storage;
 mod shared_units;
 pub mod standard_lib;
 pub mod timings;
@@ -57,11 +58,10 @@ pub mod unit_dependencies;
 pub mod unit_graph;
 pub mod unused_deps;
 
-use cargo_util::collections::{HashMap, HashSet};
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{BufRead, BufWriter, Write};
@@ -71,10 +71,39 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{Context as _, Error};
 use cargo_platform::{Cfg, Platform};
+use cargo_util::collections::{HashMap, HashSet};
+use cargo_util::{ExecStats, ProcessBuilder, ProcessError, paths};
 use cargo_util_schemas::core::CrateType;
+use cargo_util_schemas::manifest::TomlDebugInfo;
+use cargo_util_terminal::Verbosity;
 use cargo_util_terminal::report::{AnnotationKind, Group, Level, Renderer, Snippet};
 use regex::Regex;
+use rustfix::diagnostics::Applicability;
 use tracing::{debug, instrument, trace};
+
+use self::job_queue::{Job, JobQueue, JobState, Work};
+use self::output_depinfo::output_depinfo;
+use self::output_sbom::build_sbom;
+use self::trim_paths::trim_paths_args;
+use self::trim_paths::trim_paths_args_rustdoc;
+use self::unit_graph::UnitDep;
+use crate::compiler::future_incompat::FutureIncompatReport;
+use crate::compiler::locking::{LockKey, ReuseStatus, UnitAccess, UnitLockSpec};
+use crate::compiler::shared_storage::SharedStorage;
+use crate::compiler::timings::SectionTiming;
+use crate::context::FingerprintMethod;
+use crate::diagnostics::get_key_value;
+use crate::util::OnceExt;
+use crate::util::errors::{CargoResult, VerboseError};
+use crate::util::interning::InternedString;
+use crate::util::machine_message::{self, Message};
+use crate::util::{add_path_args, internal, path_args};
+use crate::workspace::PackageId;
+use crate::workspace::Target;
+use crate::workspace::TargetKind;
+use crate::workspace::manifest::TargetSourcePath;
+use crate::workspace::profiles::{PanicStrategy, Profile, StripInner};
+use crate::workspace::{Feature, features};
 
 pub use self::build_config::UserIntent;
 pub use self::build_config::{BuildConfig, CompileMode, MessageFormat};
@@ -90,42 +119,15 @@ pub use self::compile_kind::{CompileKind, CompileKindFallback, CompileTarget};
 pub use self::crate_type::CrateTypeExt;
 pub use self::custom_build::LinkArgTarget;
 pub use self::custom_build::{BuildOutput, BuildScriptOutputs, BuildScripts, LibraryPath};
-pub(crate) use self::fingerprint::DirtyReason;
 pub use self::fingerprint::RustdocFingerprint;
 pub use self::job_queue::Freshness;
-use self::job_queue::{Job, JobQueue, JobState, Work};
-use self::locking::{LockKey, ReuseStatus, UnitAccess, UnitLockSpec};
-pub(crate) use self::layout::Layout;
 pub use self::lto::Lto;
-use self::output_depinfo::output_depinfo;
-use self::output_sbom::build_sbom;
-use self::trim_paths::trim_paths_args;
-use self::trim_paths::trim_paths_args_rustdoc;
-use self::unit_graph::UnitDep;
-
-use crate::compiler::future_incompat::FutureIncompatReport;
-use crate::compiler::timings::SectionTiming;
 pub use crate::compiler::unit::Unit;
 pub use crate::compiler::unit::UnitIndex;
 pub use crate::compiler::unit::UnitInterner;
-use crate::context::FingerprintMethod;
-use crate::diagnostics::get_key_value;
-use crate::util::OnceExt;
-use crate::util::errors::{CargoResult, VerboseError};
-use crate::util::interning::InternedString;
-use crate::util::machine_message::{self, Message};
-use crate::util::{add_path_args, internal, path_args};
-use crate::workspace::PackageId;
-use crate::workspace::Target;
-use crate::workspace::TargetKind;
-use crate::workspace::manifest::TargetSourcePath;
-use crate::workspace::profiles::{PanicStrategy, Profile, StripInner};
-use crate::workspace::{Feature, features};
 
-use cargo_util::{ExecStats, ProcessBuilder, ProcessError, paths};
-use cargo_util_schemas::manifest::TomlDebugInfo;
-use cargo_util_terminal::Verbosity;
-use rustfix::diagnostics::Applicability;
+pub(crate) use self::fingerprint::DirtyReason;
+pub(crate) use self::layout::Layout;
 
 const RUSTDOC_CRATE_VERSION_FLAG: &str = "--crate-version";
 
@@ -243,8 +245,7 @@ fn compile<'gctx>(
             .fine_grain_locking
             .then(|| Arc::new(Mutex::new(None)));
         let (mut job, reuse_hook) = if unit.mode.is_run_custom_build() {
-            let enable_shared_reuse =
-                lock.is_some() && build_runner.files().is_shared_unit(unit);
+            let enable_shared_reuse = lock.is_some() && build_runner.files().is_shared_unit(unit);
             custom_build::prepare_with_reuse(
                 build_runner,
                 unit,
@@ -337,6 +338,53 @@ fn compile<'gctx>(
                 fresh_work(build_runner)?
             });
 
+            if should_dedup_out_dir(build_runner, unit)
+                && let Some(shared_storage) = build_runner.files().shared_storage()
+            {
+                let cached_hash_file = build_runner
+                    .files()
+                    .fingerprint_dir(unit)
+                    .join("output-hash");
+                let out_dir = build_runner.files().out_dir(unit);
+
+                let add_deduplicate_step = |job: &mut Job| {
+                    let cached_hash_file = cached_hash_file.clone();
+                    let shared_storage = shared_storage.clone();
+                    job.after(Work::new(move |state| {
+                        if let Some(hash) = deduplicate_out_dir(&out_dir, &shared_storage) {
+                            let mut f = File::create(&cached_hash_file)?;
+                            f.write_all(hash.as_bytes())?;
+                            state.add_object_storage_output(hash);
+                        }
+                        Ok(())
+                    }));
+                };
+
+                if job.freshness().is_dirty() {
+                    _ = std::fs::remove_file(&cached_hash_file);
+
+                    add_deduplicate_step(&mut job);
+                } else {
+                    match std::fs::read_to_string(&cached_hash_file) {
+                        Ok(hash) => {
+                            // If a previous build added objects to shared storage and then they were
+                            // removed via GC, we need to re-link them into shared storage, otherwise the
+                            // manifest would be created with "dangling pointers" to objects that dont exist
+                            if !shared_storage.unit_output_exists(&hash) {
+                                add_deduplicate_step(&mut job);
+                            } else {
+                                build_runner.object_storage_outputs.insert(hash);
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            // If the unit was not deduplicated for some reason, go ahead try to deduplicate
+                            // it now.
+                            add_deduplicate_step(&mut job);
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
             (job, reuse_hook)
         };
 
@@ -432,11 +480,14 @@ fn rustc(
     unit: &Unit,
     exec: &Arc<dyn Executor>,
 ) -> CargoResult<Work> {
-    let mut rustc = prepare_rustc(build_runner, unit)?;
+    let dep_links = DepLinks::new(build_runner, unit)?;
+    let mut rustc = prepare_rustc(build_runner, unit, dep_links.as_ref())?;
+    let dep_links = dep_links.map(|links| (links.dir, links.files));
 
     let name = unit.pkg.name();
 
     let root = build_runner.files().output_dir(unit);
+    let incremental = unit.profile.incremental;
 
     // Prepare the native lib state (extra `-L` and `-l` flags).
     let build_script_outputs = Arc::clone(&build_runner.build_script_outputs);
@@ -500,10 +551,11 @@ fn rustc(
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let script_metadatas = build_runner.find_build_script_metadatas(unit);
     let is_local = unit.is_local();
-    let shared_record = build_runner
-        .shared_units
-        .as_ref()
-        .and_then(|s| s.record(unit, &build_runner.files().build_unit_dir(unit)));
+    let shared_record = build_runner.shared_units.as_ref().and_then(|s| {
+        let files = build_runner.files();
+        let id = files.metadata(unit).unit_id();
+        s.record(unit, id, &files.build_unit_dir(unit))
+    });
     let out_dir_link = build_runner.files().out_dir_link(unit);
     let incremental_lock = (unit.profile.incremental
         && !crate::workspace::features::is_fork_defaults_disabled())
@@ -553,12 +605,7 @@ fn rustc(
     }
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
     return Ok(Work::new(move |state| {
-        // Remove all files from the out dir to avoid overwriting a file that is hardlinked
-        // outside of build-dir.
-        if root.exists() {
-            paths::remove_dir_all(&root)?;
-        }
-        paths::create_dir_all(&root)?;
+        prepare_out_dir(&root, incremental)?;
 
         // Only at runtime have we discovered what the extra -L and -l
         // arguments are for native libraries, so we process those here. We
@@ -589,6 +636,9 @@ fn rustc(
             Some(link) => {
                 let lock = shared_units::lock_out_dir(link)?;
                 shared_units::point_out_dir(link, &root)?;
+                if let Some((dir, files)) = &dep_links {
+                    shared_units::link_deps(dir, files)?;
+                }
                 Some(lock)
             }
             None => None,
@@ -602,6 +652,7 @@ fn rustc(
             None => None,
         };
 
+        output_options.remove_old_cache();
         state.running(&rustc);
         let timestamp = fingerprint::stamp_invocation_time(&timestamp_file)?;
         if let Some(sbom) = sbom {
@@ -790,6 +841,38 @@ fn rustc(
     }
 }
 
+fn prepare_out_dir(root: &Path, incremental: bool) -> CargoResult<()> {
+    if !root.exists() {
+        return paths::create_dir_all(root);
+    }
+
+    // Avoid overwriting files hardlinked outside of build-dir.
+    if !incremental || paths::symlink_metadata(root)?.is_symlink() {
+        paths::remove_dir_all(root)?;
+        return paths::create_dir_all(root);
+    }
+
+    let entries = root
+        .read_dir()
+        .with_context(|| format!("failed to read directory `{}`", root.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        // Reused codegen units can still refer to .dwo files from earlier sessions.
+        // See https://github.com/rust-lang/rust/issues/167153.
+        if file_type.is_file() && path.extension() == Some(OsStr::new("dwo")) {
+            continue;
+        }
+        if file_type.is_dir() {
+            paths::remove_dir_all(path)?;
+        } else {
+            paths::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
 fn verbose_if_simple_exit_code(err: Error) -> Error {
     // If a signal on unix (`code == None`) or an abnormal termination
     // on Windows (codes like `0xC0000409`), don't hide the error details.
@@ -877,9 +960,7 @@ fn collect_committed_outputs(ctx: &UnitCommitContext) -> CargoResult<Vec<PathBuf
     for p in &ctx.expected_outputs {
         match fs::metadata(p) {
             Ok(_) => committed.push(p.clone()),
-            Err(e)
-                if ctx.may_omit_expected_outputs && e.kind() == std::io::ErrorKind::NotFound =>
-            {
+            Err(e) if ctx.may_omit_expected_outputs && e.kind() == std::io::ErrorKind::NotFound => {
                 // Explicit output-altering rustc flags (e.g. `--emit=asm` or
                 // `--print`) may intentionally omit default predicted artifacts.
             }
@@ -950,11 +1031,18 @@ fn run_exclusive_unit_body(
     }
     fingerprint::clear_fingerprint(&ctx.fingerprint)?;
     inner.call(state)?;
-    let committed_fp = fs::read(&ctx.fingerprint)
-        .with_context(|| format!("missing committed fingerprint `{}`", ctx.fingerprint.display()))?;
+    let committed_fp = fs::read(&ctx.fingerprint).with_context(|| {
+        format!(
+            "missing committed fingerprint `{}`",
+            ctx.fingerprint.display()
+        )
+    })?;
     let committed_ts = if !ctx.expected_outputs.is_empty() {
         Some(fs::read(&ctx.timestamp_file).with_context(|| {
-            format!("missing committed timestamp `{}`", ctx.timestamp_file.display())
+            format!(
+                "missing committed timestamp `{}`",
+                ctx.timestamp_file.display()
+            )
         })?)
     } else {
         None
@@ -1028,11 +1116,17 @@ fn wrap_lock_or_reuse(
                 fingerprint::clear_fingerprint(&ctx.fingerprint)?;
                 inner.call(state)?;
                 let committed_fp = fs::read(&ctx.fingerprint).with_context(|| {
-                    format!("missing committed fingerprint `{}`", ctx.fingerprint.display())
+                    format!(
+                        "missing committed fingerprint `{}`",
+                        ctx.fingerprint.display()
+                    )
                 })?;
                 let committed_ts = if !ctx.expected_outputs.is_empty() {
                     Some(fs::read(&ctx.timestamp_file).with_context(|| {
-                        format!("missing committed timestamp `{}`", ctx.timestamp_file.display())
+                        format!(
+                            "missing committed timestamp `{}`",
+                            ctx.timestamp_file.display()
+                        )
                     })?)
                 } else {
                     None
@@ -1055,6 +1149,30 @@ fn wrap_lock_or_reuse(
             UnitAccess::Pending => anyhow::bail!("unit lock decision was not initialized"),
         }
     })
+}
+
+fn should_dedup_out_dir(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    build_runner.bcx.gctx.cli_unstable().shared_object_storage
+        // We don't deduplicate local units as they are more likely to change frequently
+        // leaving behind objects that will likely never be used again.
+        && !unit.is_local()
+        // We also do not deduplicate build script run outputs as we don't wipe the OUT_DIR
+        // so its possible a build script could edit a file from a previous run.
+        // If the filesystem does not support reflinks, that would poison the object storage
+        // by write to it through a hardlink.
+        && !unit.mode.is_run_custom_build()
+}
+
+#[tracing::instrument(skip_all)]
+fn deduplicate_out_dir(out_dir: &Path, shared_storage: &SharedStorage) -> Option<String> {
+    match shared_storage.insert_or_dedup_out_dir(out_dir) {
+        Ok(hash) => Some(hash),
+        Err(err) => {
+            // couldn't deduplicate, but we can continue the build
+            debug!(?out_dir, ?err, "failed to insert file into object storage");
+            None
+        }
+    }
 }
 
 /// Link the compiled target (often of form `foo-{metadata_hash}`) to the
@@ -1086,8 +1204,8 @@ fn link_targets(
 
     Ok(Work::new(move |state| {
         // If we're a "root crate", e.g., the target of this compilation, then we
-        // hard link our outputs out of the `deps` directory into the directory
-        // above. This means that `cargo build` will produce binaries in
+        // hard link selected outputs from the unit's `out` directory into the artifact
+        // directory. This means that `cargo build` will produce binaries in
         // `target/debug` which one probably expects.
         let mut destinations = vec![];
         for output in outputs.iter() {
@@ -1214,7 +1332,11 @@ where
 /// completion of other units will be added later in runtime, such as flags
 /// from build scripts.
 #[tracing::instrument(skip_all)]
-fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<ProcessBuilder> {
+fn prepare_rustc(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    dep_links: Option<&DepLinks>,
+) -> CargoResult<ProcessBuilder> {
     let gctx = build_runner.bcx.gctx;
     let is_primary = build_runner.is_primary_package(unit);
     let is_workspace = build_runner.bcx.ws.is_member(&unit.pkg);
@@ -1238,7 +1360,7 @@ fn prepare_rustc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     if build_runner.admission.is_some() {
         base.env(admission::ADMISSION_NESTED_ENV, "1");
     }
-    build_deps_args(&mut base, build_runner, unit)?;
+    build_deps_args(&mut base, build_runner, unit, dep_links)?;
     add_cap_lints(build_runner.bcx, unit, &mut base);
     // A nightly rustc can run its frontend on several threads, which helps
     // most with large crates that otherwise keep a single core busy. Added
@@ -1429,7 +1551,7 @@ fn prepare_rustdoc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
         rustdoc.arg("-Zunstable-options");
     }
 
-    build_deps_args(&mut rustdoc, build_runner, unit)?;
+    build_deps_args(&mut rustdoc, build_runner, unit, None)?;
     rustdoc::add_root_urls(build_runner, unit, &mut rustdoc)?;
 
     rustdoc::add_output_format(build_runner, &mut rustdoc)?;
@@ -1547,6 +1669,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
                 paths::remove_dir_all(&crate_dir)?;
             }
         };
+        output_options.remove_old_cache();
         state.running(&rustdoc);
         let timestamp = fingerprint::stamp_invocation_time(&timestamp_file)?;
 
@@ -1757,12 +1880,12 @@ fn build_base_args(
         codegen_backend,
         codegen_units,
         debuginfo,
-        debug_assertions,
         split_debuginfo,
+        debug_assertions,
         overflow_checks,
         rpath,
-        ref panic,
         incremental,
+        ref panic,
         strip,
         rustflags: profile_rustflags,
         trim_paths,
@@ -2091,10 +2214,11 @@ fn build_deps_args(
     cmd: &mut ProcessBuilder,
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
+    dep_links: Option<&DepLinks>,
 ) -> CargoResult<()> {
     let bcx = build_runner.bcx;
 
-    for arg in lib_search_paths(build_runner, unit)? {
+    for arg in lib_search_paths(build_runner, unit, dep_links)? {
         cmd.arg(arg);
     }
 
@@ -2151,7 +2275,7 @@ fn build_deps_args(
             }
         }
     }
-    for arg in extern_args(build_runner, unit, &mut unstable_opts)? {
+    for arg in extern_args(build_runner, unit, dep_links, &mut unstable_opts)? {
         cmd.arg(arg);
     }
 
@@ -2214,10 +2338,11 @@ fn remove_loose_objects(dir: &Path, prefix: &str) {
 pub fn lib_search_paths(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
+    dep_links: Option<&DepLinks>,
 ) -> CargoResult<Vec<OsString>> {
     let mut lib_search_paths = Vec::new();
     // Add all dependency args to rustc process
-    let paths = dep_paths_for_args(unit, build_runner);
+    let paths = dep_paths_for_args(unit, build_runner, dep_links);
 
     for path in paths {
         let mut deps = OsString::from("dependency=");
@@ -2225,15 +2350,105 @@ pub fn lib_search_paths(
         lib_search_paths.extend(["-L".into(), deps]);
     }
 
-    // Be sure that the host path is also listed. This'll ensure that proc macro
-    // dependencies are correctly found (for reexported macros).
-    if !unit.kind.is_host() {
-        let mut deps = OsString::from("dependency=");
-        deps.push(build_runner.files().host_deps(unit));
-        lib_search_paths.extend(["-L".into(), deps]);
+    Ok(lib_search_paths)
+}
+
+/// Libraries of path packages that `unit` loads from a directory of links
+/// instead of the units' own directories.
+///
+/// With debuginfo, rustc puts the debugger scripts of every crate an
+/// executable (or a dynamic or static library) loads into each of its codegen
+/// units. The query behind it covers the path of each crate, so it codegens
+/// all of them again when one moves, although the scripts are the same (see
+/// `collect_debugger_visualizers_transitive` in rustc). The directory of a
+/// unit keyed by content changes on every edit (see [`shared_units`]). So a
+/// test of a large crate would never reuse anything after an edit below it.
+///
+/// rustc resolves symlinks before it records the path, so these are hard
+/// links. They belong to `unit` and change under the lock of its
+/// `CompilationFiles::out_dir_link`: worktrees that use other versions of a
+/// library do not get in each other's way.
+pub struct DepLinks {
+    dir: PathBuf,
+    units: HashSet<Unit>,
+    /// What to link into `dir`.
+    files: Vec<PathBuf>,
+}
+
+impl DepLinks {
+    fn new(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Option<DepLinks>> {
+        let bcx = build_runner.bcx;
+        let files = build_runner.files();
+        // Targets where rustc embeds no debugger scripts do not need it, and
+        // on Apple ones it would break debugging: the executable names the
+        // libraries it was linked from, and debuggers read them.
+        let triple = bcx.target_data.short_name(&unit.kind);
+        if !unit.profile.incremental
+            || unit.mode.is_check()
+            || !unit.requires_upstream_objects()
+            || triple.contains("-apple-")
+            || triple.contains("-windows-")
+            // The dep-info would name the links.
+            || bcx.gctx.cli_unstable().binary_dep_depinfo
+        {
+            return Ok(None);
+        }
+        let Some(out_dir_link) = files.out_dir_link(unit) else {
+            return Ok(None);
+        };
+
+        let mut units = indirect_deps(unit, build_runner);
+        units.extend(
+            build_runner
+                .unit_deps(unit)
+                .iter()
+                .map(|dep| dep.unit.clone()),
+        );
+        units.retain(|dep| {
+            files.is_content_keyed(dep)
+                && dep.mode == CompileMode::Build
+                && !dep.artifact.is_true()
+                && match dep.target.kind() {
+                    TargetKind::Lib(kinds) => {
+                        // An executable may look for a dylib where it was linked.
+                        !kinds.contains(&CrateType::Dylib)
+                            // Windows cannot replace a file that a rustc of
+                            // another worktree has loaded.
+                            && !(cfg!(windows) && kinds.contains(&CrateType::ProcMacro))
+                    }
+                    _ => false,
+                }
+        });
+        if units.is_empty() {
+            return Ok(None);
+        }
+
+        let mut names = HashSet::default();
+        let mut links = Vec::new();
+        for dep in &units {
+            for output in build_runner.outputs(dep)?.iter() {
+                if !matches!(output.flavor, FileFlavor::Linkable | FileFlavor::Rmeta) {
+                    continue;
+                }
+                if !names.insert(output.path.file_name().map(|n| n.to_owned())) {
+                    // Two builds of a crate that only their directory tells
+                    // apart.
+                    return Ok(None);
+                }
+                links.push(output.path.clone());
+            }
+        }
+        Ok(Some(DepLinks {
+            dir: shared_units::dep_links_dir(&out_dir_link),
+            units,
+            files: links,
+        }))
     }
 
-    Ok(lib_search_paths)
+    fn link(&self, file: &Path) -> PathBuf {
+        self.dir
+            .join(file.file_name().expect("an output has a name"))
+    }
 }
 
 /// Generate a list of paths for the rustc `-L` args.
@@ -2249,11 +2464,42 @@ pub fn lib_search_paths(
 ///    proc-macro itself.
 /// 3. Don't include direct dependencies because they are passed with `--extern` and rustc does not
 ///    need `-L` if it was already passed as `--extern`
-fn dep_paths_for_args(unit: &Unit, build_runner: &BuildRunner<'_, '_>) -> Vec<PathBuf> {
+fn dep_paths_for_args(
+    unit: &Unit,
+    build_runner: &BuildRunner<'_, '_>,
+    dep_links: Option<&DepLinks>,
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = indirect_deps(unit, build_runner)
+        .into_iter()
+        .map(|u| match dep_links {
+            Some(links) if links.units.contains(&u) => links.dir.clone(),
+            _ => build_runner.files().out_dir(&u),
+        })
+        .collect();
+
+    // We are in the hot path that needs to always run (even for rebuilds)
+    // There could be a potentially large amount of paths for large workspaces.
+    // We want to sort and dedup the paths but doing so is a bit expsensive when comparing PathBufs
+    // directly. So instead we only sort valid Utf8 paths as &str's which is a bit faster.
+    // We do not allow non utf8 paths when building, so we take advantage of that by treating them
+    // as a single value when sorting/deduplicating.
+    //
+    // For reference this saves about ~30ms on Zed
+    paths.sort_unstable_by(|a, b| match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => a.cmp(b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Less,
+    });
+    paths.dedup_by(|a, b| matches!((a.to_str(), b.to_str()), (Some(x), Some(y)) if x == y));
+
+    paths
+}
+
+/// The dependencies of `unit`'s dependencies that rustc may load, see
+/// [`dep_paths_for_args`] for which those are.
+fn indirect_deps(unit: &Unit, build_runner: &BuildRunner<'_, '_>) -> HashSet<Unit> {
     let direct = build_runner.unit_deps(unit);
-    if direct.is_empty() {
-        return Vec::new();
-    }
 
     // Checks crate type rustc actually set rather than the `target.proc-macro` flag.
     // The latter is inconsistent.
@@ -2292,28 +2538,7 @@ fn dep_paths_for_args(unit: &Unit, build_runner: &BuildRunner<'_, '_>) -> Vec<Pa
         }
     }
 
-    let mut paths: Vec<PathBuf> = indirect
-        .into_iter()
-        .map(|u| build_runner.files().out_dir(&u))
-        .collect();
-
-    // We are in the hot path that needs to always run (even for rebuilds)
-    // There could be a potentially large amount of paths for large workspaces.
-    // We want to sort and dedup the paths but doing so is a bit expsensive when comparing PathBufs
-    // directly. So instead we only sort valid Utf8 paths as &str's which is a bit faster.
-    // We do not allow non utf8 paths when building, so we take advantage of that by treating them
-    // as a single value when sorting/deduplicating.
-    //
-    // For reference this saves about ~30ms on Zed
-    paths.sort_unstable_by(|a, b| match (a.to_str(), b.to_str()) {
-        (Some(a), Some(b)) => a.cmp(b),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Less,
-    });
-    paths.dedup_by(|a, b| matches!((a.to_str(), b.to_str()), (Some(x), Some(y)) if x == y));
-
-    paths
+    indirect
 }
 
 fn is_public_dependency_enabled(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
@@ -2329,6 +2554,7 @@ fn is_public_dependency_enabled(build_runner: &BuildRunner<'_, '_>, unit: &Unit)
 pub fn extern_args(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
+    dep_links: Option<&DepLinks>,
     unstable_opts: &mut bool,
 ) -> CargoResult<Vec<OsString>> {
     let mut result = Vec::new();
@@ -2368,9 +2594,13 @@ pub fn extern_args(
         value.push(extern_crate_name.as_str());
         value.push("=");
 
-        let mut pass = |file| {
+        let links = dep_links.filter(|links| links.units.contains(&dep.unit));
+        let mut pass = |file: &Path| {
             let mut value = value.clone();
-            value.push(file);
+            match links {
+                Some(links) => value.push(links.link(file)),
+                None => value.push(file),
+            }
             result.push(OsString::from("--extern"));
             result.push(value);
         };
@@ -2487,8 +2717,6 @@ struct OutputOptions {
 impl OutputOptions {
     fn for_dirty(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> OutputOptions {
         let path = build_runner.files().message_cache_path(unit);
-        // Remove old cache, ignore ENOENT, which is the common case.
-        drop(fs::remove_file(&path));
         let cache_cell = Some((path, OnceCell::new()));
 
         let show_diagnostics = true;
@@ -2501,6 +2729,18 @@ impl OutputOptions {
             show_diagnostics,
             warnings_seen: 0,
             errors_seen: 0,
+        }
+    }
+
+    /// Removes the messages cached by an earlier build of the unit.
+    ///
+    /// Call this right before the compiler runs, not when planning the build:
+    /// until the unit is locked for that, another Cargo may have just built it
+    /// and be about to replay its messages.
+    fn remove_old_cache(&self) {
+        if let Some((path, _)) = &self.cache_cell {
+            // Ignore ENOENT, which is the common case.
+            drop(fs::remove_file(path));
         }
     }
 
@@ -2914,16 +3154,16 @@ impl ManifestErrorContext {
             path: unit.pkg.manifest_path().to_owned(),
             spans: unit.pkg.manifest().document_rc(),
             contents: unit.pkg.manifest().contents().map(String::from),
-            requested_kinds: bcx.target_data.requested_kinds().to_owned(),
-            host_name: bcx.rustc().host,
             rename_table,
-            cwd: path_args(build_runner.bcx.ws, unit).1,
+            requested_kinds: bcx.target_data.requested_kinds().to_owned(),
             cfgs: bcx
                 .target_data
                 .requested_kinds()
                 .iter()
                 .map(|k| bcx.target_data.cfg(*k).to_owned())
                 .collect(),
+            host_name: bcx.rustc().host,
+            cwd: path_args(build_runner.bcx.ws, unit).1,
             term_width: bcx
                 .gctx
                 .shell()

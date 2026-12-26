@@ -1,9 +1,5 @@
 //! Access common paths and manipulate the filesystem
 
-use filetime::FileTime;
-use itertools::Itertools;
-use walkdir::WalkDir;
-
 use std::cell::RefCell;
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -12,6 +8,10 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use filetime::FileTime;
+use itertools::Itertools;
+use walkdir::WalkDir;
 
 use crate::compare::assert_e2e;
 use crate::compare::match_contains;
@@ -361,16 +361,12 @@ where
     match f(path) {
         Ok(()) => {}
         Err(ref e) if e.kind() == ErrorKind::PermissionDenied => {
-            let mut p = t!(path.metadata()).permissions();
-            p.set_readonly(false);
-            t!(fs::set_permissions(path, p));
+            t!(cargo_util::paths::set_not_readonly(path));
 
             // Unix also requires the parent to not be readonly for example when
             // removing files
             let parent = path.parent().unwrap();
-            let mut p = t!(parent.metadata()).permissions();
-            p.set_readonly(false);
-            t!(fs::set_permissions(parent, p));
+            t!(cargo_util::paths::set_not_readonly(parent));
 
             f(path).unwrap_or_else(|e| {
                 panic!("failed to {} {}: {}", desc, path.display(), e);
@@ -489,6 +485,7 @@ pub fn windows_reserved_names_are_allowed() -> bool {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
+
     use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
 
     let test_file_name: Vec<_> = OsStr::new("aux.rs").encode_wide().chain([0]).collect();

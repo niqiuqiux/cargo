@@ -2,6 +2,11 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use anyhow::Error;
+
+use super::VersionPreferences;
+use super::context::ResolverContext;
+use super::types::{ConflictMap, ConflictReason};
 use crate::sources::IndexSummary;
 use crate::sources::path::RecursivePathSource;
 use crate::sources::source::QueryKind;
@@ -9,11 +14,6 @@ use crate::util::edit_distance::{closest, edit_distance};
 use crate::util::errors::CargoResult;
 use crate::util::{GlobalContext, OptVersionReq, VersionExt};
 use crate::workspace::{Dependency, PackageId, Registry, Summary};
-use anyhow::Error;
-
-use super::VersionPreferences;
-use super::context::ResolverContext;
-use super::types::{ConflictMap, ConflictReason};
 
 /// Error during resolution providing a path of `PackageId`s.
 pub struct ResolveError {
@@ -258,7 +258,7 @@ pub(super) fn activation_error(
             dep.version_req(),
             locked_version
         );
-        for candidate in version_candidates {
+        for candidate in &version_candidates {
             match candidate {
                 IndexSummary::Candidate(summary) => {
                     if let Some(violation) = version_prefs.too_new(&summary) {
@@ -271,10 +271,17 @@ pub(super) fn activation_error(
                         );
                     } else {
                         // HACK: If this was a real candidate, we wouldn't hit this case.
-                        // so it must be a patch which get normalized to being a candidate
-                        let _ =
-                            writeln!(&mut msg, "  version {} is unavailable", summary.version());
+                        // so it must be a patch which get normalized to being a candidate,
+                        // or a version filtered out by --publish-time constraints
+                        let _ = writeln!(
+                            &mut msg,
+                            "  version {} was excluded from resolution",
+                            summary.version()
+                        );
                     }
+                }
+                IndexSummary::Unavailable(summary) => {
+                    let _ = writeln!(&mut msg, "  version {} is unavailable", summary.version());
                 }
                 IndexSummary::Yanked(summary) => {
                     let _ = writeln!(&mut msg, "  version {} is yanked", summary.version());
@@ -309,6 +316,49 @@ pub(super) fn activation_error(
                     );
                 }
             }
+        }
+
+        if dep.source_id().is_crates_io() {
+            // Per RFC 4016, unavailable versions should have a reason shown on their
+            // crate page, so link it. Yanked versions have no such requirement.
+            let newest_unavailable = version_candidates
+                .iter()
+                .filter_map(|s| match s {
+                    IndexSummary::Unavailable(s) => Some(s),
+                    _ => None,
+                })
+                .max_by_key(|s| s.package_id());
+            if let Some(s) = newest_unavailable {
+                let name = s.name();
+                let version = s.version();
+                let _ = write!(
+                    &mut hints,
+                    "\nnote: for more information about {name} {version}, visit https://crates.io/crates/{name}/{version}"
+                );
+            }
+        }
+
+        // Suggest `cargo update <name>@<version>` if three conditions hold:
+        // - The version is locked (otherwise re-resolving wouldn't change things)
+        // - The locked version is unavailable
+        // - The root is a local package (otherwise the lockfile came from a remote package,
+        // for instance via `cargo install`, and the user can't update it)
+        if let Some(v) = dep.version_req().locked_version()
+            && version_candidates
+                .iter()
+                .any(|s| s.is_unavailable() && s.package_id().version() == v)
+            && resolver_ctx
+                .parents
+                .path_to_bottom(&parent.package_id())
+                .last()
+                .is_some_and(|(root, _)| root.source_id().is_path())
+        {
+            let name = dep.package_name();
+            let _ = write!(
+                &mut hints,
+                "\nhelp: to select a different version, run `cargo update {name}@{v}`\
+                \nhelp: alternatively, change the requirement in Cargo.toml",
+            );
         }
     } else if let Some(candidates) = alt_versions(registry, dep) {
         let candidates = match candidates {
@@ -572,6 +622,7 @@ fn alt_names(
         .into_iter()
         .map(|s| match s {
             IndexSummary::Candidate(sum)
+            | IndexSummary::Unavailable(sum)
             | IndexSummary::Yanked(sum)
             | IndexSummary::Offline(sum)
             | IndexSummary::Unsupported(sum, _)

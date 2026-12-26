@@ -233,9 +233,21 @@ impl LockManager {
 
         let fs = Filesystem::new(key.0.clone());
         let mut backoff = Duration::from_millis(10);
+        let mut reported_wait = false;
         let lock = loop {
             if let Some(lock) = fs.try_open_ro_shared_create(&key.0)? {
                 break lock;
+            }
+            if !std::mem::replace(&mut reported_wait, true) {
+                build_runner.bcx.gctx.shell().status_with_color(
+                    "Blocking",
+                    format!(
+                        "waiting for file lock on {} ({})",
+                        unit.pkg.name(),
+                        build_runner.files().unit_hash(unit)
+                    ),
+                    &crate::util::style::NOTE,
+                )?;
             }
             let now = Instant::now();
             if now >= deadline {
@@ -476,11 +488,17 @@ impl LockManager {
         }
     }
 
-    #[instrument(skip(self))]
-    pub fn lock(&self, key: &LockKey) -> CargoResult<()> {
+    #[instrument(skip(self, on_wait))]
+    pub fn lock(&self, key: &LockKey, on_wait: &dyn Fn(String)) -> CargoResult<()> {
         let locks = self.locks.read().unwrap();
         if let Some(lock) = locks.get(&key) {
+            match flock::try_lock_exclusive(lock.file()) {
+                Ok(()) => return Ok(()),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
             tracing::trace!("waiting for an exclusive lock on {key}");
+            on_wait(format!("waiting for file lock on {key}"));
             flock::lock_exclusive(lock.file())?;
         } else {
             bail!("lock was not found in lock manager: {key}");
@@ -507,15 +525,16 @@ impl LockManager {
     /// is reused. If the unit is incompatible (`NotReusable`), waiting is
     /// bounded so incompatible concurrent builds fail cleanly instead of
     /// livelocking forever.
-    #[instrument(skip(self, check_reuse))]
+    #[instrument(skip(self, check_reuse, on_wait))]
     pub fn lock_or_reuse(
         &self,
         key: &LockKey,
         check_reuse: &dyn Fn() -> ReuseStatus,
+        on_wait: &dyn Fn(String),
     ) -> CargoResult<UnitAccess> {
         let reuse_timeout = lock_reuse_timeout();
         let wait_timeout = lock_wait_timeout(reuse_timeout);
-        self.lock_or_reuse_with_timeouts(key, check_reuse, reuse_timeout, wait_timeout)
+        self.lock_or_reuse_with_timeouts(key, check_reuse, reuse_timeout, wait_timeout, on_wait)
     }
 
     fn lock_or_reuse_with_timeouts(
@@ -524,6 +543,7 @@ impl LockManager {
         check_reuse: &dyn Fn() -> ReuseStatus,
         not_reusable_timeout: Duration,
         overall_timeout: Duration,
+        on_wait: &dyn Fn(String),
     ) -> CargoResult<UnitAccess> {
         let locks = self.locks.read().unwrap();
         let Some(lock) = locks.get(key) else {
@@ -533,6 +553,12 @@ impl LockManager {
         let started = Instant::now();
         let mut backoff = Duration::from_millis(10);
         let mut stalled_since: Option<Instant> = None;
+        let mut told = false;
+        let mut tell = |what| {
+            if !std::mem::replace(&mut told, true) {
+                on_wait(what);
+            }
+        };
         loop {
             let overall_elapsed = started.elapsed();
             if overall_elapsed >= overall_timeout {
@@ -592,6 +618,7 @@ impl LockManager {
                         }
                         status => {
                             flock::unlock(file)?;
+                            tell(format!("waiting for other builds to release {key}"));
                             let reason = match status {
                                 ReuseStatus::NotReady => {
                                     "unit remained incomplete while no builder held the exclusive lock"
@@ -621,6 +648,7 @@ impl LockManager {
                 }
                 Err(TryLockError::WouldBlock) => {
                     // An active writer holds the exclusive lock right now; wait
+                    tell(format!("waiting for file lock on {key}"));
                     // patiently within `overall_timeout` without tripping the
                     // shorter `not_reusable_timeout`.
                     let remaining = overall_timeout.saturating_sub(overall_elapsed);
@@ -810,6 +838,7 @@ mod tests {
                 &|| ReuseStatus::NotReusable("environment variable mismatch"),
                 Duration::from_millis(80),
                 Duration::from_secs(5),
+                &|_| {},
             )
             .unwrap_err();
         let msg = err.to_string();
@@ -825,6 +854,7 @@ mod tests {
                 &|| ReuseStatus::NotReady,
                 Duration::from_millis(80),
                 Duration::from_secs(5),
+                &|_| {},
             )
             .unwrap_err();
         let msg_nr = err_not_ready.to_string();
@@ -839,6 +869,7 @@ mod tests {
                 &|| ReuseStatus::Reusable,
                 Duration::from_secs(5),
                 Duration::from_secs(5),
+                &|_| {},
             )
             .unwrap();
         assert_eq!(decision, UnitAccess::SharedReuse);
@@ -896,7 +927,9 @@ mod tests {
             reuse: Some((Arc::clone(&access), Arc::new(|| ReuseStatus::Reusable))),
         };
         assert!(matches!(
-            manager.try_acquire_unit_nonblocking(&spec_reusable).unwrap(),
+            manager
+                .try_acquire_unit_nonblocking(&spec_reusable)
+                .unwrap(),
             UnitReadiness::SharedReuse
         ));
         assert_eq!(*access.lock().unwrap(), UnitAccess::SharedReuse);
@@ -938,10 +971,7 @@ mod tests {
         //    that unlocks automatically on drop unless disarmed.
         let spec_ex = UnitLockSpec {
             lock: key.clone(),
-            reuse: Some((
-                Arc::clone(&access2),
-                Arc::new(|| ReuseStatus::NotReady),
-            )),
+            reuse: Some((Arc::clone(&access2), Arc::new(|| ReuseStatus::NotReady))),
         };
         let guard = match manager.try_acquire_unit_nonblocking(&spec_ex).unwrap() {
             UnitReadiness::ExclusiveAcquired(g) => g,

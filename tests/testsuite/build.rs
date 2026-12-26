@@ -7,10 +7,6 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use crate::prelude::*;
-use crate::utils::cargo_exe;
-use crate::utils::cargo_process;
-use crate::utils::tools;
 use cargo::GlobalContext;
 use cargo::compiler::UserIntent;
 use cargo::ops::CompileOptions;
@@ -25,6 +21,11 @@ use cargo_test_support::{
 };
 use cargo_util::paths::dylib_path_envvar;
 use cargo_util_terminal::Shell;
+
+use crate::prelude::*;
+use crate::utils::cargo_exe;
+use crate::utils::cargo_process;
+use crate::utils::tools;
 
 #[cargo_test]
 fn cargo_compile_simple() {
@@ -229,11 +230,9 @@ fn cargo_compile_with_redundant_default_mode() {
         .file("src/foo.rs", &main_file(r#""i am foo""#, &[]))
         .build();
 
-    p.cargo("build --debug")
+    p.cargo("build --dev")
         .with_stderr_data(str![[r#"
-[ERROR] unexpected argument '--debug' found
-
-  tip: to enable the debug profile for `cargo build`, pass `--profile debug`
+[ERROR] unexpected argument '--dev' found
 
 Usage: cargo[EXE] build [OPTIONS]
 
@@ -2706,8 +2705,9 @@ fn recompile_space_in_name() {
 #[cfg(unix)]
 #[cargo_test]
 fn credentials_is_unreadable() {
-    use cargo_test_support::paths::home;
     use std::os::unix::prelude::*;
+
+    use cargo_test_support::paths::home;
     let p = project()
         .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
         .file("src/lib.rs", "")
@@ -3016,13 +3016,11 @@ fn example_bin_same_name() {
     p.cargo("build --examples").run();
 
     assert!(!p.bin("foo").is_file());
-    // We expect a file of the form bin/foo-{metadata_hash}
     assert!(p.bin("examples/foo").is_file());
 
     p.cargo("build --examples").run();
 
     assert!(!p.bin("foo").is_file());
-    // We expect a file of the form bin/foo-{metadata_hash}
     assert!(p.bin("examples/foo").is_file());
 }
 
@@ -4782,7 +4780,7 @@ fn cdylib_not_lifted() {
                     .to_str()
                     .unwrap()
             )
-            .into_iter()
+            .unwrap()
             .count(),
             1
         );
@@ -6935,7 +6933,7 @@ fn should_not_include_direct_deps_paths_in_rustc_args() {
         .build();
 
     // Graph: foo -> my-direct-dep -> my-indirect-dep
-    // We want to make sure `-L .../my-indirect-dep` is passed but not `-L .../my-direct-dep`
+    // We want to make sure `-L` is passed for my-indirect-dep's output directory but not my-direct-dep's.
     p.cargo("-v build")
         .with_stderr_data(str![[r#"
 [LOCKING] 2 packages to highest compatible versions
@@ -7027,7 +7025,7 @@ fn should_include_deps_paths_of_lib_crate_type_with_proc_macro_true() {
 
     // Graph: foo -> my-direct-dep -> my-indirect-dep
     // Explicit `crate-type` wins over `proc-macro = true` when invoking rustc,
-    // so `my-direct-dep` is an ordinary rlib and `-L .../my-indirect-dep` is needed.
+    // so `my-direct-dep` is an ordinary rlib and `-L` is needed for my-indirect-dep's output directory.
     p.cargo("-v build")
         .with_stderr_data(str![[r#"
 [LOCKING] 2 packages to highest compatible versions
@@ -7037,6 +7035,92 @@ fn should_include_deps_paths_of_lib_crate_type_with_proc_macro_true() {
 [RUNNING] `rustc --crate-name my_direct_dep [..] --crate-type lib [..] --extern proc_macro [..]`
 [COMPILING] foo v0.0.0 ([ROOT]/foo)
 [RUNNING] `rustc --crate-name foo [..] --out-dir [ROOT]/foo/target/debug/build/foo/[HASH]/out -L dependency=[ROOT]/foo/target/debug/build/my-indirect-dep/[HASH]/out --extern my_direct_dep=[ROOT]/foo/target/debug/build/my-direct-dep/[HASH]/out/[..] --force-warn=unused_crate_dependencies`
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]].unordered())
+        .run();
+}
+
+/// Regression test of <https://github.com/rust-lang/cargo/issues/3334>.
+#[cargo_test]
+fn should_include_reexported_proc_macro_paths_with_target() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                edition = "2021"
+                resolver = "3"
+
+                [dependencies]
+                my-direct-dep = { path = "my-direct-dep" }
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                pub fn value() -> u32 {
+                    my_direct_dep::answer!()
+                }
+            "#,
+        )
+        .file(
+            "my-direct-dep/Cargo.toml",
+            r#"
+                [package]
+                name = "my-direct-dep"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                my-proc-macro = { path = "../my-proc-macro" }
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("my-direct-dep/src/lib.rs", "pub use my_proc_macro::answer;")
+        .file(
+            "my-proc-macro/Cargo.toml",
+            r#"
+                [package]
+                name = "my-proc-macro"
+                version = "0.1.0"
+                edition = "2021"
+
+                [lib]
+                proc-macro = true
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file(
+            "my-proc-macro/src/lib.rs",
+            r#"
+                use proc_macro::TokenStream;
+
+                #[proc_macro]
+                pub fn answer(_: TokenStream) -> TokenStream {
+                    "42".parse().unwrap()
+                }
+            "#,
+        )
+        .build();
+
+    p.cargo("-v build --target host-tuple")
+        .with_stderr_data(str![[r#"
+[LOCKING] 2 packages to highest Rust [..] compatible versions
+[COMPILING] my-proc-macro v0.1.0 ([ROOT]/foo/my-proc-macro)
+[RUNNING] `rustc --crate-name my_proc_macro [..]`
+[COMPILING] my-direct-dep v0.1.0 ([ROOT]/foo/my-direct-dep)
+[RUNNING] `rustc --crate-name my_direct_dep [..] --out-dir [ROOT]/foo/target/[HOST_TARGET]/debug/build/my-direct-dep/[HASH]/out --target [HOST_TARGET] --extern my_proc_macro=[ROOT]/foo/target/debug/build/my-proc-macro/[HASH]/out/[..] --force-warn=unused_crate_dependencies`
+[COMPILING] foo v0.0.0 ([ROOT]/foo)
+[RUNNING] `rustc --crate-name foo [..] --out-dir [ROOT]/foo/target/[HOST_TARGET]/debug/build/foo/[HASH]/out --target [HOST_TARGET] -L dependency=[ROOT]/foo/target/debug/build/my-proc-macro/[HASH]/out --extern my_direct_dep=[ROOT]/foo/target/[HOST_TARGET]/debug/build/my-direct-dep/[HASH]/out/[..] --force-warn=unused_crate_dependencies`
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]].unordered())

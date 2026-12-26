@@ -409,8 +409,7 @@ impl AdmissionController {
         let memory_opt = cfg.and_then(|c| c.memory).unwrap_or(true);
         let min_free_memory =
             parse_min_free_memory(cfg.and_then(|c| c.min_free_memory.as_deref()))?;
-        let max_memory_percent =
-            parse_max_memory_percent(cfg.and_then(|c| c.max_memory_percent))?;
+        let max_memory_percent = parse_max_memory_percent(cfg.and_then(|c| c.max_memory_percent))?;
         let default_unit_memory =
             parse_default_unit_memory(cfg.and_then(|c| c.default_unit_memory.as_deref()))?;
         let package_memory = parse_package_memory(cfg)?;
@@ -643,12 +642,18 @@ impl AdmissionController {
             Err(e) => return self.trip_fail_open_candidate(&e),
         };
 
-        let global_idle = scan.live_slots == 0
-            && self.local_untracked_executing.load(Ordering::Acquire) == 0;
+        let global_idle =
+            scan.live_slots == 0 && self.local_untracked_executing.load(Ordering::Acquire) == 0;
 
         if global_idle {
             if let Some((slot_index, lock_file)) = scan.candidate_slot {
-                return self.finalize_grant_candidate(0, slot_index, lock_file, &candidates[0], now_ms);
+                return self.finalize_grant_candidate(
+                    0,
+                    slot_index,
+                    lock_file,
+                    &candidates[0],
+                    now_ms,
+                );
             }
         }
 
@@ -789,8 +794,7 @@ impl AdmissionController {
         if let Ok(mut hist) = self.history.lock() {
             match hist.get_mut(&est.key) {
                 Some(entry) => {
-                    entry.peak_bytes =
-                        merge_peak_rss(entry.peak_bytes, peak_rss_bytes, succeeded);
+                    entry.peak_bytes = merge_peak_rss(entry.peak_bytes, peak_rss_bytes, succeeded);
                     entry.last_seen_secs = now_secs;
                 }
                 None if succeeded => {
@@ -937,9 +941,8 @@ impl AdmissionController {
         }
 
         // Rule 1: estimated aggregate peak budget using checked integer math.
-        let budget = ((sys_mem.total as u128)
-            .saturating_mul(self.max_memory_percent as u128)
-            / 100) as u64;
+        let budget =
+            ((sys_mem.total as u128).saturating_mul(self.max_memory_percent as u128) / 100) as u64;
         if total_reserved.saturating_add(needed_bytes) > budget {
             return Some(WaitReason::MemoryBudget {
                 reserved: total_reserved,
@@ -1984,8 +1987,8 @@ mod imp {
             if kr != libc::KERN_SUCCESS {
                 return None;
             }
-            let avail_pages = (vm_stat.free_count as u64)
-                .saturating_add((vm_stat.inactive_count as u64) / 2);
+            let avail_pages =
+                (vm_stat.free_count as u64).saturating_add((vm_stat.inactive_count as u64) / 2);
             let available = avail_pages.saturating_mul(page_size as u64).min(total);
             Some(SystemMemory { total, available })
         }
@@ -2360,9 +2363,7 @@ mod tests {
             )))
             .is_err()
         );
-        assert!(
-            parse_max_jobs(Some(&AdmissionMaxJobsConfig::String("4".to_string()))).is_err()
-        );
+        assert!(parse_max_jobs(Some(&AdmissionMaxJobsConfig::String("4".to_string()))).is_err());
         assert_eq!(
             parse_max_jobs(Some(&AdmissionMaxJobsConfig::Integer(1))).unwrap(),
             1
@@ -2420,8 +2421,11 @@ mod tests {
             _ => panic!("global idle must admit first"),
         };
         // Backdate slot 0 so its ramp has completely expired (`age >= 10s`).
-        fs::write(slot_meta_path(td.path(), 0), format!("v1 pid=1 bytes={gib} started_ms=0\n"))
-            .unwrap();
+        fs::write(
+            slot_meta_path(td.path(), 0),
+            format!("v1 pid=1 bytes={gib} started_ms=0\n"),
+        )
+        .unwrap();
         // `big` needs 2 GiB > 1 GiB available; must still defer even with
         // floor == 0 and ramp == 0.
         assert!(matches!(
@@ -2491,9 +2495,7 @@ Cached:          8000000 kB
         mountinfo.extend_from_slice(
             b"28 24 0:25 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:4 - cgroup2 cgroup2 rw,nsdelegate\n",
         );
-        mountinfo.extend_from_slice(
-            "29 24 0:25 /user.slice /mnt/容器\\040cg".as_bytes(),
-        );
+        mountinfo.extend_from_slice("29 24 0:25 /user.slice /mnt/容器\\040cg".as_bytes());
         mountinfo.extend_from_slice(b"_\xfe rw,nosuid - cgroup2 cgroup2 rw\n");
 
         use std::ffi::OsString;

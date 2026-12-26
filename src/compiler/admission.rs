@@ -1948,6 +1948,18 @@ mod imp {
     use std::ffi::CStr;
     use std::mem;
 
+    // As in util::cpu, use the system Mach ABI directly. libc does not
+    // expose host_page_size and deprecates its mach_host_self declaration.
+    unsafe extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+        fn mach_host_self() -> libc::mach_port_t;
+        fn host_page_size(host: libc::host_t, size: *mut libc::vm_size_t) -> libc::kern_return_t;
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
+    }
+
     pub(super) fn probe_system_memory() -> Option<SystemMemory> {
         let mut total: u64 = 0;
         let mut size = mem::size_of::<u64>();
@@ -1970,8 +1982,10 @@ mod imp {
         // `vm_statistics64` buffer. Conservatively credit free pages plus half
         // of inactive pages.
         unsafe {
+            let host = mach_host_self();
             let mut page_size: libc::vm_size_t = 0;
-            if libc::host_page_size(libc::mach_host_self(), &mut page_size) != libc::KERN_SUCCESS {
+            if host_page_size(host, &mut page_size) != libc::KERN_SUCCESS || page_size == 0 {
+                let _ = mach_port_deallocate(mach_task_self_, host);
                 return None;
             }
             let mut vm_stat: libc::vm_statistics64 = mem::zeroed();
@@ -1979,11 +1993,14 @@ mod imp {
                 / mem::size_of::<libc::integer_t>())
                 as libc::mach_msg_type_number_t;
             let kr = libc::host_statistics64(
-                libc::mach_host_self(),
+                host,
                 libc::HOST_VM_INFO64,
                 (&mut vm_stat as *mut libc::vm_statistics64).cast(),
                 &mut count,
             );
+            // Each mach_host_self call acquires a send right. Admission polls
+            // repeatedly, so release it even if the statistics query fails.
+            let _ = mach_port_deallocate(mach_task_self_, host);
             if kr != libc::KERN_SUCCESS {
                 return None;
             }
@@ -1992,6 +2009,13 @@ mod imp {
             let available = avail_pages.saturating_mul(page_size as u64).min(total);
             Some(SystemMemory { total, available })
         }
+    }
+
+    #[test]
+    fn macos_memory_probe_returns_host_memory() {
+        let memory = probe_system_memory().expect("Mach host memory query must succeed");
+        assert!(memory.total > 0);
+        assert!(memory.available <= memory.total);
     }
 }
 

@@ -1,11 +1,11 @@
 //! The `cargo report rebuilds` command.
 
-use cargo_util::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
 use anyhow::Context as _;
+use cargo_util::collections::{HashMap, HashSet};
 use cargo_util_schemas::core::PackageIdSpec;
 use cargo_util_terminal::report::Group;
 use cargo_util_terminal::report::Level;
@@ -519,6 +519,7 @@ fn format_dirty_reason(
             let new = new.len();
             format!("rerun-if-changed paths changed: {old} path(s) -> {new} path(s)",)
         }
+        DirtyReason::Unknown => "unknown".to_string(),
         DirtyReason::NothingObvious => "nothing obvious".to_string(),
         DirtyReason::Forced => "forced rebuild".to_string(),
         DirtyReason::FreshBuild => "fresh build".to_string(),

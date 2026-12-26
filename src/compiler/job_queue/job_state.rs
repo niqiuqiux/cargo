@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use cargo_util::ProcessBuilder;
 
+use super::{Artifact, DiagDedupe, Job, JobId, Message};
 use crate::compiler::admission::AdmissionPermit;
 use crate::compiler::future_incompat::FutureBreakageItem;
 use crate::compiler::locking::{LockKey, PreAcquiredExclusive, ReuseStatus, UnitAccess};
@@ -15,8 +16,6 @@ use crate::context::WarningHandling;
 use crate::util::Queue;
 use crate::util::interning::InternedString;
 use crate::{CargoResult, compiler::locking::LockManager};
-
-use super::{Artifact, DiagDedupe, Job, JobId, Message};
 
 /// A `JobState` is constructed by `JobQueue::run` and passed to `Job::run`. It includes everything
 /// necessary to communicate between the main thread and the execution of the job.
@@ -85,9 +84,9 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         warning_handling: WarningHandling,
     ) -> Self {
         Self {
-            id,
             messages,
             output,
+            id,
             rmeta_required: Cell::new(rmeta_required),
             lock_manager,
             admission_permit: RefCell::new(admission_permit),
@@ -177,7 +176,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
     }
 
     pub fn lock_exclusive(&self, lock: &LockKey) -> CargoResult<()> {
-        self.lock_manager.lock(lock)
+        self.lock_manager.lock(lock, &|what| self.blocking(what))
     }
 
     pub fn lock_or_reuse(
@@ -185,7 +184,12 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         lock: &LockKey,
         check_reuse: &dyn Fn() -> ReuseStatus,
     ) -> CargoResult<UnitAccess> {
-        self.lock_manager.lock_or_reuse(lock, check_reuse)
+        self.lock_manager
+            .lock_or_reuse(lock, check_reuse, &|what| self.blocking(what))
+    }
+
+    fn blocking(&self, what: String) {
+        self.messages.push(Message::Blocking(what));
     }
 
     pub fn downgrade_to_shared(&self, lock: &LockKey) -> CargoResult<()> {
@@ -198,6 +202,10 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
 
     pub fn on_section_timing_emitted(&self, section: SectionTiming) {
         self.messages.push(Message::SectionTiming(self.id, section));
+    }
+
+    pub fn add_object_storage_output(&self, hash: String) {
+        self.messages.push(Message::ObjectStorageOutput(hash));
     }
 
     /// Reports the peak resident set size (in bytes) of this unit's process,

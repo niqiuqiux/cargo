@@ -113,8 +113,8 @@
 mod job;
 mod job_state;
 
-use cargo_util::collections::{HashMap, HashSet};
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -123,13 +123,13 @@ use std::time::{Duration, Instant};
 use std::{env, io};
 
 use anyhow::{Context as _, format_err};
+use cargo_util::collections::{HashMap, HashSet};
+use cargo_util_schemas::manifest::TomlDebugInfo;
+use cargo_util_terminal::Shell;
 use jobserver::{Acquired, HelperThread};
 use semver::Version;
 use tracing::{debug, trace};
 
-pub use self::job::Freshness::{self, Dirty, Fresh};
-pub use self::job::{Job, Work};
-pub use self::job_state::JobState;
 use super::BuildContext;
 use super::BuildRunner;
 use super::CompileMode;
@@ -157,8 +157,10 @@ use crate::util::machine_message::{self, Message as _};
 use crate::util::{self, internal};
 use crate::util::{DependencyQueue, GlobalContext, Progress, ProgressStyle, Queue};
 use crate::workspace::{PackageId, TargetKind};
-use cargo_util_schemas::manifest::TomlDebugInfo;
-use cargo_util_terminal::Shell;
+
+pub use self::job::Freshness::{self, Dirty, Fresh};
+pub use self::job::{Job, Work};
+pub use self::job_state::JobState;
 
 /// This structure is backed by the `DependencyQueue` type and manages the
 /// queueing of compilation steps for each package. Packages enqueue units of
@@ -245,6 +247,8 @@ struct DrainState<'gctx> {
     /// How many jobs we've finished
     finished: usize,
     per_package_future_incompat_reports: Vec<FutureIncompatReportPackage>,
+
+    object_storage_outputs: BTreeSet<String>,
 }
 
 struct UnitLockWait {
@@ -435,6 +439,9 @@ enum Message {
     /// cross-process admission memory learning and (with `-Zmem-stats`) `--timings`.
     PeakMemory(JobId, u64),
     UnusedExterns(JobId, std::collections::BTreeSet<InternedString>),
+    ObjectStorageOutput(String),
+    /// A job waits for another Cargo, see `JobState::blocking`.
+    Blocking(String),
 }
 
 impl<'gctx> JobQueue<'gctx> {
@@ -579,6 +586,7 @@ impl<'gctx> JobQueue<'gctx> {
             ),
             finished: 0,
             per_package_future_incompat_reports: Vec::new(),
+            object_storage_outputs: build_runner.object_storage_outputs.clone(),
         };
 
         // Create a helper thread for acquiring jobserver tokens
@@ -624,7 +632,13 @@ impl<'gctx> DrainState<'gctx> {
         errors: &mut ErrorsDuringDrain,
     ) {
         if let Some(admission) = self.admission.clone() {
-            self.spawn_work_with_admission(&admission, build_runner, jobserver_helper, scope, errors);
+            self.spawn_work_with_admission(
+                &admission,
+                build_runner,
+                jobserver_helper,
+                scope,
+                errors,
+            );
             return;
         }
 
@@ -739,42 +753,29 @@ impl<'gctx> DrainState<'gctx> {
                     // If contended, immediately drop `permit` and defer this
                     // unit so neither an admission slot nor a jobserver token
                     // is held across unit-lock waits.
-                    let (final_permit, pre_lock) =
-                        if let Some(spec) = self.pending_queue[pending_idx].1.unit_lock().cloned() {
-                            match build_runner.lock_manager.try_acquire_unit_nonblocking(&spec) {
-                                Ok(UnitReadiness::ExclusiveAcquired(pre)) => {
-                                    (Some(permit), Some(pre))
-                                }
-                                Ok(UnitReadiness::SharedReuse) => {
-                                    // Reuse executes no compiler; release slot immediately.
-                                    drop(permit);
-                                    (None, None)
-                                }
-                                Ok(UnitReadiness::Contended { stalled_reason }) => {
-                                    drop(permit);
-                                    if let Err(timeout_err) = self.record_unit_lock_contention(
-                                        &candidate_unit,
-                                        &spec.lock,
-                                        stalled_reason,
-                                    ) {
-                                        if self.fail_pending_unit(
-                                            pending_idx,
-                                            timeout_err,
-                                            build_runner,
-                                            errors,
-                                        ) {
-                                            continue;
-                                        }
-                                        return;
-                                    }
-                                    // Try other non-contended pending units immediately.
-                                    continue;
-                                }
-                                Err(probe_err) => {
-                                    drop(permit);
+                    let (final_permit, pre_lock) = if let Some(spec) =
+                        self.pending_queue[pending_idx].1.unit_lock().cloned()
+                    {
+                        match build_runner
+                            .lock_manager
+                            .try_acquire_unit_nonblocking(&spec)
+                        {
+                            Ok(UnitReadiness::ExclusiveAcquired(pre)) => (Some(permit), Some(pre)),
+                            Ok(UnitReadiness::SharedReuse) => {
+                                // Reuse executes no compiler; release slot immediately.
+                                drop(permit);
+                                (None, None)
+                            }
+                            Ok(UnitReadiness::Contended { stalled_reason }) => {
+                                drop(permit);
+                                if let Err(timeout_err) = self.record_unit_lock_contention(
+                                    &candidate_unit,
+                                    &spec.lock,
+                                    stalled_reason,
+                                ) {
                                     if self.fail_pending_unit(
                                         pending_idx,
-                                        probe_err,
+                                        timeout_err,
                                         build_runner,
                                         errors,
                                     ) {
@@ -782,10 +783,25 @@ impl<'gctx> DrainState<'gctx> {
                                     }
                                     return;
                                 }
+                                // Try other non-contended pending units immediately.
+                                continue;
                             }
-                        } else {
-                            (Some(permit), None)
-                        };
+                            Err(probe_err) => {
+                                drop(permit);
+                                if self.fail_pending_unit(
+                                    pending_idx,
+                                    probe_err,
+                                    build_runner,
+                                    errors,
+                                ) {
+                                    continue;
+                                }
+                                return;
+                            }
+                        }
+                    } else {
+                        (Some(permit), None)
+                    };
 
                     self.unit_lock_wait.remove(&candidate_unit);
                     if candidate_pos == 0 {
@@ -865,11 +881,7 @@ impl<'gctx> DrainState<'gctx> {
     ) -> bool {
         let (unit, _, _) = self.pending_queue.remove(pending_idx);
         self.unit_lock_wait.remove(&unit);
-        if self
-            .head_mem_wait
-            .as_ref()
-            .is_some_and(|(u, _)| u == &unit)
-        {
+        if self.head_mem_wait.as_ref().is_some_and(|(u, _)| u == &unit) {
             self.head_mem_wait = None;
         }
         *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
@@ -1109,11 +1121,10 @@ impl<'gctx> DrainState<'gctx> {
                         let was_dirty = self.active_dirty.remove(&id);
                         let peak = self.observed_peaks.remove(&id);
                         if let (Some(admission), Some(bytes)) = (&self.admission, peak) {
-                            let est = self
-                                .unit_estimates
-                                .get(&unit)
-                                .cloned()
-                                .unwrap_or_else(|| admission.estimate_unit(&unit, build_runner.bcx));
+                            let est =
+                                self.unit_estimates.get(&unit).cloned().unwrap_or_else(|| {
+                                    admission.estimate_unit(&unit, build_runner.bcx)
+                                });
                             admission.observe_peak(&est, bytes, result.is_ok());
                         }
                         if was_dirty {
@@ -1214,12 +1225,21 @@ impl<'gctx> DrainState<'gctx> {
                         .and_modify(|v| *v = (*v).max(bytes))
                         .or_insert(bytes);
                 }
-                // Keep `--timings` / `-Zbuild-analysis` publication strictly
-                // gated on `-Zmem-stats` so admission RSS learning never alters
-                // timing or build-log output.
+                // Publish RSS only when upstream reporting requests it;
+                // admission's independent learning does not enable reports.
                 if build_runner.bcx.capture_rusage() {
                     self.timings.unit_peak_memory(build_runner, id, bytes);
                 }
+            }
+            Message::ObjectStorageOutput(hash) => {
+                self.object_storage_outputs.insert(hash);
+            }
+            Message::Blocking(what) => {
+                build_runner.bcx.gctx.shell().status_with_color(
+                    "Blocking",
+                    what,
+                    &crate::util::style::NOTE,
+                )?;
             }
         }
 
@@ -1394,6 +1414,15 @@ impl<'gctx> DrainState<'gctx> {
         {
             self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, e);
         }
+        if errors.count == 0
+            && self.queue.is_empty()
+            && self.pending_queue.is_empty()
+            && let Some(storage) = build_runner.files().shared_storage()
+        {
+            if let Err(err) = storage.save_build_outputs(&self.object_storage_outputs) {
+                debug!(?err, "failed to save object storage outputs");
+            }
+        }
         if build_runner.bcx.build_config.emit_json() {
             let mut shell = build_runner.bcx.gctx.shell();
             let msg = machine_message::BuildFinished {
@@ -1469,11 +1498,17 @@ impl<'gctx> DrainState<'gctx> {
         let status = match (active_names.is_empty(), show_wait, self.admission_deferred) {
             (true, true, Some(reason)) => format!(": waiting for admission ({reason})"),
             (false, true, Some(reason)) => {
-                format!(": {} (waiting: {})", active_names.join(", "), reason.short_label())
+                format!(
+                    ": {} (waiting: {})",
+                    active_names.join(", "),
+                    reason.short_label()
+                )
             }
             _ => format!(": {}", active_names.join(", ")),
         };
-        let _ = self.progress.tick_now(self.finished, self.total_units, &status);
+        let _ = self
+            .progress
+            .tick_now(self.finished, self.total_units, &status);
     }
 
     fn name_for_progress(&self, unit: &Unit) -> String {

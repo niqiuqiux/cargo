@@ -8,8 +8,8 @@
 //!
 //! There are several mechanisms that influence a Unit's freshness:
 //!
-//! - The [`Fingerprint`] is a hash, saved to the filesystem in the
-//!   `.fingerprint` directory, that tracks information about the Unit. If the
+//! - The [`Fingerprint`] is a hash, saved to the filesystem in the Unit's
+//!   `fingerprint` directory, that tracks information about the Unit. If the
 //!   fingerprint is missing (such as the first time the unit is being
 //!   compiled), then the unit is dirty. If any of the fingerprint fields
 //!   change (like the name of the source file), then the Unit is considered
@@ -115,9 +115,8 @@
 //!       are hashed after remapping when `trim-paths` is enabled.
 //!
 //! When deciding what should go in the Metadata vs the Fingerprint, consider
-//! that some files (like dylibs) do not have a hash in their filename. Thus,
-//! if a value changes, only the fingerprint will detect the change (consider,
-//! for example, swapping between different features). Fields that are only in
+//! that some files (like dylibs) do not have a hash in their filename. Their
+//! unit directory still changes when switching features. Fields that are only in
 //! Metadata generally aren't relevant to the fingerprint because they
 //! fundamentally change the output (like target vs host changes the directory
 //! where it is emitted).
@@ -125,8 +124,8 @@
 //! ## Fingerprint files
 //!
 //! Fingerprint information is stored in the
-//! `target/{debug,release}/.fingerprint/` directory. Each Unit is stored in a
-//! separate directory. Each Unit directory contains:
+//! `<build-dir>/[<target>/]<profile>/build/<package>/<hash>/fingerprint/`
+//! directory. Each fingerprint directory contains:
 //!
 //! - A file with a 16 hex-digit hash. This is the Fingerprint hash, used for
 //!   quick loading and comparison.
@@ -179,7 +178,7 @@
 //! if the crate will need to be rebuilt. Example:
 //!
 //! ```makefile
-//! /path/to/target/debug/deps/cargo-b6219d178925203d: src/bin/main.rs src/bin/cargo/cli.rs # … etc.
+//! /path/to/target/debug/build/foo/b6219d178925203d/out/foo: src/bin/main.rs src/bin/foo/cli.rs # … etc.
 //! ```
 //!
 //! #### Fingerprint dep-info files
@@ -278,9 +277,9 @@
 //! In the new-style, each `rerun-if` directive is translated to the
 //! corresponding [`LocalFingerprint`] variant. The [`RerunIfChanged`] variant
 //! compares the mtime of the given filenames against the mtime of the
-//! "output" file.
+//! `run/stdout` file.
 //!
-//! Similar to normal units, the build script "output" file mtime is rewound
+//! Similar to normal units, the build script `run/stdout` file mtime is rewound
 //! to the time just before the build script is executed to handle mid-build
 //! modifications.
 //!
@@ -326,7 +325,7 @@
 //! tracks the individual "rerun-if" items listed by the build script.
 //!
 //! The "rerun-if" statements from a *previous* build are stored in the build
-//! output directory in a file called `output`. Cargo parses this file when
+//! script's run unit directory in `run/stdout`. Cargo parses this file when
 //! the Unit for that build script is prepared for the [`JobQueue`]. The
 //! Fingerprint code can then use that information to compute the Fingerprint
 //! and compare against the old fingerprint hash.
@@ -382,7 +381,8 @@ mod dep_info;
 mod dirty_reason;
 mod rustdoc;
 
-use cargo_util::collections::{HashMap, HashSet};
+use cargo_util::collections::HashSet;
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::env;
 use std::ffi::OsString;
@@ -392,32 +392,21 @@ use std::hash::{self, Hash, Hasher};
 use std::io::{self};
 use std::ops::Not;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use anyhow::Context as _;
 use anyhow::format_err;
+use cargo_util::collections::HashMap;
 use cargo_util::paths;
 use cargo_util_schemas::manifest::TomlTrimPaths;
 use filetime::FileTime;
+use portable_atomic::AtomicU64;
 use serde::de;
 use serde::ser;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
-
-use crate::compiler::locking::{ReuseStatus, UnitAccess};
-use crate::compiler::shared_units::{MarkerStatus, Reuse};
-use crate::compiler::unit_graph::UnitDep;
-use crate::context::FingerprintMethod;
-use cargo_util_config::Env;
-use crate::util;
-use crate::util::errors::CargoResult;
-use crate::util::interning::InternedString;
-use crate::util::log_message::LogMessage;
-use crate::util::{StableHasher, internal, path_args};
-use crate::workspace::Package;
-use crate::{CARGO_ENV, GlobalContext};
 
 use super::BuildContext;
 use super::BuildRunner;
@@ -427,6 +416,19 @@ use super::Unit;
 use super::UnitIndex;
 use super::Work;
 use super::custom_build::BuildDeps;
+use crate::compiler::locking::{ReuseStatus, UnitAccess};
+use crate::compiler::shared_units::{MarkerStatus, Reuse};
+use crate::compiler::unit_graph::UnitDep;
+use crate::context::FingerprintMethod;
+use crate::util;
+use crate::util::errors::CargoResult;
+use crate::util::interning::InternedString;
+use crate::util::log_message::LogMessage;
+use crate::util::{StableHasher, internal, path_args};
+use crate::workspace::Package;
+use crate::workspace::manifest::ManifestMetadata;
+use crate::{CARGO_ENV, GlobalContext};
+use cargo_util_config::Env;
 
 pub use self::dep_info::Checksum;
 pub use self::dep_info::parse_dep_info;
@@ -586,7 +588,23 @@ pub fn prepare_target_with_access(
         let pkg_fp_fallback: Option<Result<String, String>> = if overridden {
             None
         } else {
-            Some(pkg_fingerprint(build_runner.bcx, &unit.pkg).map_err(|e| format!("{e:#}")))
+            let precalculated =
+                fingerprint
+                    .local
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find_map(|local| match local {
+                        LocalFingerprint::Precalculated(value) => Some(value.clone()),
+                        _ => None,
+                    });
+            // calculate_run_custom_build already scanned legacy scripts' inputs.
+            // Reuse that result to avoid walking the package and reporting its
+            // filesystem warnings twice. New-style scripts still need a fallback
+            // in case this run stops emitting rerun-if-* directives.
+            Some(precalculated.map(Ok).unwrap_or_else(|| {
+                pkg_fingerprint(build_runner.bcx, &unit.pkg).map_err(|e| format!("{e:#}"))
+            }))
         };
         let output_path = build_runner.build_explicit_deps[unit]
             .build_script_output
@@ -725,10 +743,6 @@ pub struct Fingerprint {
     /// Information about the inputs that affect this Unit (such as source
     /// file mtimes or build script environment variables).
     local: Mutex<Vec<LocalFingerprint>>,
-    /// Cached hash of the [`Fingerprint`] struct. Used to improve performance
-    /// for hashing.
-    #[serde(skip)]
-    memoized_hash: Mutex<Option<u64>>,
     /// RUSTFLAGS/RUSTDOCFLAGS environment variable value (or config value).
     rustflags: Vec<String>,
     /// Hash of various config settings that change how things are compiled.
@@ -736,6 +750,11 @@ pub struct Fingerprint {
     /// The rustc target. This is only relevant for `.json` files, otherwise
     /// the metadata hash segregates the units.
     compile_kind: u64,
+
+    /// Cached hash of the [`Fingerprint`] struct. Used to improve performance
+    /// for hashing.
+    #[serde(skip)]
+    memoized_hash: Mutex<Option<u64>>,
     /// Unit index for this fingerprint, used for tracing cascading rebuilds.
     /// Not persisted to disk as indices can change between builds.
     #[serde(skip)]
@@ -875,7 +894,7 @@ impl<'de> Deserialize<'de> for DepFingerprint {
 /// The paths here don't change much between compilations but they're used as
 /// inputs when we probe the filesystem looking at information.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
-enum LocalFingerprint {
+pub(super) enum LocalFingerprint {
     /// This is a precalculated fingerprint which has an opaque string we just
     /// hash as usual. This variant is primarily used for rustdoc where we
     /// don't have a dep-info file to compare against.
@@ -972,7 +991,7 @@ impl LocalFingerprint {
     // TODO: `std::env::var` is allowed at this moment. Should figure out
     // if it makes sense if permitting to read env from the env snapshot.
     #[allow(clippy::disallowed_methods)]
-    fn from_env<K: AsRef<str>>(
+    pub(super) fn from_env<K: AsRef<str>>(
         key: K,
         env_config: &Arc<HashMap<String, OsString>>,
     ) -> LocalFingerprint {
@@ -1046,35 +1065,14 @@ impl LocalFingerprint {
                 if let Some(shared_files) = shared_files {
                     info.files.retain(|file, _| !shared_files.contains(file));
                 }
-                for (key, previous) in info.env.iter() {
-                    if let Some(value) = pkg.manifest().metadata().env_var(key.as_str()) {
-                        if Some(value.as_ref()) == previous.as_deref() {
-                            continue;
-                        }
-                    }
-
-                    let current = if key == CARGO_ENV {
-                        Some(cargo_exe.to_str().ok_or_else(|| {
-                            format_err!(
-                                "cargo exe path {} must be valid UTF-8",
-                                cargo_exe.display()
-                            )
-                        })?)
-                    } else {
-                        if let Some(value) = gctx.env_config()?.get(key) {
-                            value.to_str()
-                        } else {
-                            gctx.get_env(key).ok()
-                        }
-                    };
-                    if current == previous.as_deref() {
-                        continue;
-                    }
-                    return Ok(Some(StaleItem::ChangedEnv {
-                        var: key.clone(),
-                        previous: previous.clone(),
-                        current: current.map(Into::into),
-                    }));
+                if let Some(item) = find_changed_env(
+                    &info.env,
+                    pkg.manifest().metadata(),
+                    cargo_exe,
+                    gctx.env_config()?,
+                    |key| gctx.get_env(key).ok().map(Cow::Borrowed),
+                )? {
+                    return Ok(Some(item));
                 }
                 match fingerprint {
                     FingerprintMethod::Content => Ok(find_stale_file(
@@ -1096,11 +1094,17 @@ impl LocalFingerprint {
 
             // We need to verify that no paths listed in `paths` are newer than
             // the `output` path itself, or the last time the build script ran.
+            // Those known to have the content the script ran with need no
+            // mtime check (see `shared_units`).
             LocalFingerprint::RerunIfChanged { output, paths } => Ok(find_stale_file(
                 mtime_cache,
                 checksum_cache,
                 &build_root.join(output),
-                paths.iter().map(|p| (pkg_root.join(p), None)),
+                paths
+                    .iter()
+                    .map(|p| pkg_root.join(p))
+                    .filter(|p| !shared_files.is_some_and(|s| s.contains(p)))
+                    .map(|p| (p, None)),
                 FingerprintMethod::Mtime,
             )),
 
@@ -1126,17 +1130,17 @@ impl Fingerprint {
     fn new() -> Fingerprint {
         Fingerprint {
             rustc: 0,
+            features: String::new(),
+            declared_features: String::new(),
             target: 0,
             profile: 0,
             path: 0,
-            features: String::new(),
-            declared_features: String::new(),
             deps: Vec::new(),
             local: Mutex::new(Vec::new()),
-            memoized_hash: Mutex::new(None),
             rustflags: Vec::new(),
             config: 0,
             compile_kind: 0,
+            memoized_hash: Mutex::new(None),
             index: UnitIndex::default(),
             fs_status: FsStatus::Stale,
             outputs: Vec::new(),
@@ -1485,14 +1489,17 @@ impl hash::Hash for Fingerprint {
             ref features,
             ref declared_features,
             target,
-            path,
             profile,
+            path,
             ref deps,
             ref local,
+            ref rustflags,
             config,
             compile_kind,
-            ref rustflags,
-            ..
+            memoized_hash: _,
+            index: _,
+            fs_status: _,
+            outputs: _,
         } = *self;
         let local = local.lock().unwrap();
         (
@@ -1583,8 +1590,8 @@ impl StaleItem {
             }
             StaleItem::FileSizeChanged {
                 path,
-                new_size,
                 old_size,
+                new_size,
             } => {
                 info!("stale: changed {:?}", path);
                 info!("prior file size {old_size}");
@@ -1647,10 +1654,13 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     let ws_root = build_runner.bcx.ws.root();
     let cargo_exe = build_runner.bcx.gctx.cargo_exe()?;
     let timestamp_file = build_runner.files().timestamp_file(unit);
-    let reuse = build_runner
-        .shared_units
-        .as_ref()
-        .and_then(|s| s.reuse(unit, &build_runner.files().build_unit_dir(unit)));
+    let reuse = build_runner.shared_units.as_ref().and_then(|s| {
+        let files = build_runner.files();
+        let id = files.metadata(unit).unit_id();
+        s.reuse(unit, id, &files.build_unit_dir(unit))
+    });
+    // An overridden build script never runs, so it has no record to check.
+    let reuse = reuse.filter(|_| !fingerprint.outputs.is_empty());
     match reuse {
         Some(Reuse::Rebuild(marker)) => {
             fingerprint.fs_status = FsStatus::StaleItem(StaleItem::MissingFile { path: marker });
@@ -1774,7 +1784,60 @@ fn calculate_normal(
     }
     .to_vec();
 
-    let profile_hash = util::hash_u64((
+    let profile_hash = profile_hash(build_runner, unit);
+    let config = config_hash(build_runner, unit)?;
+
+    let compile_kind = unit.kind.fingerprint_hash();
+    let mut declared_features = unit.pkg.summary().features().keys().collect::<Vec<_>>();
+    declared_features.sort(); // to avoid useless rebuild if the user orders it's features
+    // differently
+
+    let src_path = {
+        // Note that .0 is hashed here, not .1 which is the cwd. That doesn't
+        // actually affect the output artifact so there's no need to hash it.
+        let src_path = path_args(build_runner.bcx.ws, unit).0;
+
+        // Some CI has random CI path for different runs.
+        // By tracking remapped paths, we avoid rebuilds when `CARGO_HOME` moves.
+        // See rust-lang/cargo#10915
+        let should_remap = match unit.profile.trim_paths {
+            TomlTrimPaths::None => false,
+            TomlTrimPaths::Object | TomlTrimPaths::All => true,
+        };
+
+        if should_remap
+            && src_path.is_absolute()
+            && let Some(remapped) = super::trim_paths::remap_path(build_runner, unit, &src_path)
+        {
+            remapped
+        } else {
+            src_path
+        }
+    };
+
+    Ok(Fingerprint {
+        rustc: util::hash_u64(&build_runner.bcx.rustc().verbose_version),
+        features: format!("{:?}", unit.features),
+        declared_features: format!("{declared_features:?}"),
+        target: util::hash_u64(&unit.target),
+        profile: profile_hash,
+        path: util::hash_u64(src_path),
+        deps,
+        local: Mutex::new(local),
+        rustflags: extra_flags,
+        config,
+        compile_kind,
+        memoized_hash: Mutex::new(None),
+        index: build_runner.bcx.unit_to_index[unit],
+        fs_status: FsStatus::Stale,
+        outputs,
+    })
+}
+
+/// The hash of the profile settings in the fingerprint of `unit`
+/// ([`Fingerprint::profile`]).
+fn profile_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> u64 {
+    util::hash_u64((
         &unit.profile,
         unit.mode,
         build_runner.bcx.extra_args_for(unit),
@@ -1792,7 +1855,13 @@ fn calculate_normal(
                     .filter(|prefix| !prefix.is_empty()),
             )
         },
-    ));
+    ))
+}
+
+/// The hash of the configuration in the fingerprint of `unit`
+/// ([`Fingerprint::config`]): the linker and flags that change how every unit
+/// is compiled.
+fn config_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<u64> {
     let mut config = StableHasher::new();
     let linker = if unit.target.for_host() && !build_runner.bcx.gctx.target_applies_to_host()? {
         build_runner.compilation.host_linker()
@@ -1825,52 +1894,81 @@ fn calculate_normal(
         .should_embed_metadata()
         .not()
         .hash(&mut config);
+    Ok(Hasher::finish(&config))
+}
 
-    let compile_kind = unit.kind.fingerprint_hash();
-    let mut declared_features = unit.pkg.summary().features().keys().collect::<Vec<_>>();
-    declared_features.sort(); // to avoid useless rebuild if the user orders it's features
-    // differently
-
-    let src_path = {
-        // Note that .0 is hashed here, not .1 which is the cwd. That doesn't
-        // actually affect the output artifact so there's no need to hash it.
-        let src_path = path_args(build_runner.bcx.ws, unit).0;
-
-        // Some CI has random CI path for different runs.
-        // By tracking remapped paths, we avoid rebuilds when `CARGO_HOME` moves.
-        // See rust-lang/cargo#10915
-        let should_remap = match unit.profile.trim_paths {
-            TomlTrimPaths::None => false,
-            TomlTrimPaths::Object | TomlTrimPaths::All => true,
-        };
-
-        if should_remap
-            && src_path.is_absolute()
-            && let Some(remapped) = super::trim_paths::remap_path(build_runner, unit, &src_path)
-        {
-            remapped
-        } else {
-            src_path
-        }
+/// Hashes what goes into the fingerprint of `unit` from the configuration of
+/// this build but not into its `unit_id`: profile extras, the linker and
+/// other [`config_hash`] settings, and `RUSTFLAGS` with path remappings.
+///
+/// Mixed into the `unit_id` of units in the build-dir shared between
+/// workspaces, and of those worktrees share (see `compute_metadata`).
+/// Otherwise two workspaces or worktrees configured differently would build
+/// the same unit directory to different fingerprints: each rebuilds what the
+/// other built, and with fine-grained locking each waits for the other to
+/// exit before it may rebuild a unit the other holds, so both wait forever
+/// (see
+/// [`LockManager::lock_or_reuse`](crate::compiler::locking::LockManager::lock_or_reuse)).
+pub fn unit_settings_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<u64> {
+    let flags = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
+        &unit.rustdocflags
+    } else {
+        &unit.rustflags
     };
+    let settings = if unit.mode.is_run_custom_build() {
+        // Its fingerprint has only `RUSTFLAGS` of these, see
+        // `calculate_run_custom_build`.
+        (0, 0)
+    } else {
+        (
+            profile_hash(build_runner, unit),
+            config_hash(build_runner, unit)?,
+        )
+    };
+    Ok(util::hash_u64((settings, flags)))
+}
 
-    Ok(Fingerprint {
-        rustc: util::hash_u64(&build_runner.bcx.rustc().verbose_version),
-        target: util::hash_u64(&unit.target),
-        profile: profile_hash,
-        path: util::hash_u64(src_path),
-        features: format!("{:?}", unit.features),
-        declared_features: format!("{declared_features:?}"),
-        deps,
-        local: Mutex::new(local),
-        memoized_hash: Mutex::new(None),
-        config: Hasher::finish(&config),
-        compile_kind,
-        index: build_runner.bcx.unit_to_index[unit],
-        rustflags: extra_flags,
-        fs_status: FsStatus::Stale,
-        outputs,
-    })
+/// The environment variables (`rerun-if-env-changed`) a build script run
+/// whose fingerprint was last written to `loc` watches, with the values it
+/// ran with. `None` if it never ran there.
+fn watched_env(loc: &Path) -> Option<Vec<(String, Option<String>)>> {
+    let json = fs::read(loc.with_extension("json")).ok()?;
+    let old: Fingerprint = serde_json::from_slice(&json).ok()?;
+    let local = old.local.into_inner().unwrap();
+    Some(
+        local
+            .into_iter()
+            .filter_map(|local| match local {
+                LocalFingerprint::RerunIfEnvChanged { var, val } => Some((var, val)),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// For a build script run whose fingerprint was last written to `loc`: a hash
+/// of the environment variables it watches with the values this build gives
+/// them, if those are not the values it ran with.
+///
+/// `None` if it ran with these values, or never ran there.
+pub fn script_env_mismatch(loc: &Path, env_config: &Arc<HashMap<String, OsString>>) -> Option<u64> {
+    let watched = watched_env(loc)?;
+    let ours = watched
+        .iter()
+        .map(
+            |(var, _)| match LocalFingerprint::from_env(var, env_config) {
+                LocalFingerprint::RerunIfEnvChanged { var, val } => (var, val),
+                _ => unreachable!("`from_env` gives `RerunIfEnvChanged`"),
+            },
+        )
+        .collect::<Vec<_>>();
+    (ours != watched).then(|| util::hash_u64(&ours))
+}
+
+/// A hash of the environment variables a build script run whose fingerprint
+/// is at `loc` watches, with the values it ran with.
+pub fn script_env_hash(loc: &Path) -> u64 {
+    util::hash_u64(watched_env(loc).unwrap_or_default())
 }
 
 /// Calculate a fingerprint for an "execute a build script" unit.  This is an
@@ -1928,12 +2026,12 @@ See https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-change
     let rustflags = unit.rustflags.to_vec();
 
     Ok(Fingerprint {
-        local: Mutex::new(local),
         rustc: util::hash_u64(&build_runner.bcx.rustc().verbose_version),
         deps,
-        outputs: if overridden { Vec::new() } else { vec![output] },
+        local: Mutex::new(local),
         rustflags,
         index: build_runner.bcx.unit_to_index[unit],
+        outputs: if overridden { Vec::new() } else { vec![output] },
 
         // Most of the other info is blank here as we don't really include it
         // in the execution of the build script, but... this may be a latent
@@ -1983,11 +2081,12 @@ fn build_script_local_fingerprints(
     unit: &Unit,
 ) -> CargoResult<(
     Box<
-        dyn FnOnce(
+        dyn Fn(
                 &BuildDeps,
                 Option<&dyn Fn() -> CargoResult<String>>,
             ) -> CargoResult<Option<Vec<LocalFingerprint>>>
-            + Send,
+            + Send
+            + Sync,
     >,
     bool,
 )> {
@@ -1999,7 +2098,7 @@ fn build_script_local_fingerprints(
         return Ok((
             Box::new(
                 move |_: &BuildDeps, _: Option<&dyn Fn() -> CargoResult<String>>| {
-                    Ok(Some(vec![fingerprint]))
+                    Ok(Some(vec![fingerprint.clone()]))
                 },
             ),
             true, // this is an overridden build script
@@ -2116,7 +2215,43 @@ fn local_fingerprints_deps(
     local
 }
 
-/// Clears the fingerprint of `unit` as [`prepare_target`] does without
+/// Finds a variable rustc read, as recorded in the dep-info's `env`, whose
+/// value is another one now.
+fn find_changed_env<'a>(
+    env: &[(String, Option<String>)],
+    metadata: &ManifestMetadata,
+    cargo_exe: &Path,
+    env_config: &HashMap<String, OsString>,
+    get_env: impl Fn(&str) -> Option<Cow<'a, str>>,
+) -> CargoResult<Option<StaleItem>> {
+    for (key, previous) in env {
+        if let Some(value) = metadata.env_var(key.as_str()) {
+            if Some(value.as_ref()) == previous.as_deref() {
+                continue;
+            }
+        }
+
+        let current = if key == CARGO_ENV {
+            Some(Cow::Borrowed(cargo_exe.to_str().ok_or_else(|| {
+                format_err!("cargo exe path {} must be valid UTF-8", cargo_exe.display())
+            })?))
+        } else if let Some(value) = env_config.get(key) {
+            value.to_str().map(Cow::Borrowed)
+        } else {
+            get_env(key)
+        };
+        if current.as_deref() != previous.as_deref() {
+            return Ok(Some(StaleItem::ChangedEnv {
+                var: key.clone(),
+                previous: previous.clone(),
+                current: current.map(Cow::into_owned),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Clears the fingerprint of `unit` as [`prepare_target_with_access`] does without
 /// fine-grained locking. Call it only with the unit's exclusive lock held,
 /// right before building it.
 pub fn clear_fingerprint(loc: &Path) -> CargoResult<()> {
@@ -2157,7 +2292,11 @@ fn read_build_nonce(timestamp_file: &Path) -> Option<String> {
         return Some(nonce.to_owned());
     }
     let mtime = paths::mtime(timestamp_file).ok()?;
-    Some(format!("mtime:{}:{}", mtime.unix_seconds(), mtime.nanoseconds()))
+    Some(format!(
+        "mtime:{}:{}",
+        mtime.unix_seconds(),
+        mtime.nanoseconds()
+    ))
 }
 
 /// Captures the current build nonces of all direct dependencies into `slot`
@@ -2426,6 +2565,12 @@ pub fn built_elsewhere(
     let pkg_root = unit.pkg.root().to_path_buf();
     let build_root = build_root(build_runner, unit);
     let ws_root = build_runner.bcx.ws.root().to_path_buf();
+    let script_out_dirs = build_runner
+        .unit_deps(unit)
+        .iter()
+        .filter(|dep| dep.unit.mode.is_run_custom_build())
+        .map(|dep| build_runner.files().out_dir(&dep.unit))
+        .collect::<Vec<_>>();
     let shared_workspace = build_runner.shared_units.as_ref().and_then(|s| {
         s.content(unit).map(|content| {
             (
@@ -2494,7 +2639,10 @@ pub fn built_elsewhere(
                 // hash and all recorded env vars match this process.
                 match parse_dep_info(&pkg_root, &build_root, &ws_root, &dep_info) {
                     Ok(Some(info)) => {
-                        if !info.files.keys().all(|f| own_files.contains(f)) {
+                        if !info.files.keys().all(|f| {
+                            own_files.contains(f)
+                                || script_out_dirs.iter().any(|dir| f.starts_with(dir))
+                        }) {
                             return ReuseStatus::NotReusable(
                                 "unit reads files outside its content hash",
                             );
@@ -2587,7 +2735,16 @@ pub fn custom_build_built_elsewhere(
     let old_timestamp_state = read_timestamp_state(&timestamp_file);
     let dep_gens_file = dep_gens_path(&loc);
     let dep_timestamps = collect_dep_timestamp_files(build_runner, unit);
-    let precalculated_fallback = pkg_fingerprint(build_runner.bcx, &unit.pkg).ok();
+    let precalculated_fallback = fingerprint
+        .local
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|local| match local {
+            LocalFingerprint::Precalculated(value) => Some(value.clone()),
+            _ => None,
+        })
+        .or_else(|| pkg_fingerprint(build_runner.bcx, &unit.pkg).ok());
     let pkg_root = unit.pkg.root().to_path_buf();
     let b_root = build_root(build_runner, unit);
     let reused_local: Arc<Mutex<Option<Vec<LocalFingerprint>>>> = Arc::new(Mutex::new(None));

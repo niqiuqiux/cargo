@@ -14,7 +14,7 @@
 //!   Cargo inserts a [`Unit`] with [`CompileMode::RunCustomBuild`]. This unit
 //!   depends on the unit of compiling the associated build script, to ensure
 //!   the executable is available before running. The [`Work`] of running the
-//!   build script is prepared in the function [`prepare`].
+//!   build script is prepared in the function [`prepare_with_reuse`].
 //!
 //! ## Running a build script
 //!
@@ -32,6 +32,19 @@
 //! [instructions]: https://doc.rust-lang.org/cargo/reference/build-scripts.html#outputs-of-the-build-script
 
 use super::locking::{ReuseStatus, UnitAccess};
+use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
+use std::path::{Path, PathBuf};
+use std::str;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context as _, bail};
+use cargo_platform::Cfg;
+use cargo_util::collections::HashMap;
+use cargo_util::collections::HashSet;
+use cargo_util::paths;
+use cargo_util_schemas::manifest::RustVersion;
+
 use super::{BuildRunner, Job, Unit, Work, fingerprint, get_dynamic_search_path};
 use crate::compiler::CompileMode;
 use crate::compiler::artifact;
@@ -41,17 +54,6 @@ use crate::util::errors::CargoResult;
 use crate::util::internal;
 use crate::util::machine_message::{self, Message};
 use crate::workspace::{PackageId, Target, profiles::ProfileRoot};
-use anyhow::{Context as _, bail};
-use cargo_platform::Cfg;
-use cargo_util::collections::HashMap;
-use cargo_util::collections::HashSet;
-use cargo_util::paths;
-use cargo_util_schemas::manifest::RustVersion;
-use std::collections::BTreeSet;
-use std::collections::hash_map::Entry;
-use std::path::{Path, PathBuf};
-use std::str;
-use std::sync::{Arc, Mutex};
 
 /// A build script instruction that tells Cargo to display an error after the
 /// build script has finished running. Read [the doc] for more.
@@ -565,6 +567,10 @@ fn build_work(
     let capture_rusage = build_runner.capture_rusage();
     let (prev_output, prev_script_out_dir) = prev_build_output(build_runner, unit);
     let metadata_hash = build_runner.get_run_build_script_metadata(unit);
+    let shared_record = build_runner
+        .shared_units
+        .as_ref()
+        .and_then(|s| s.script_record(unit, build_runner.files().metadata(unit).unit_id()));
 
     paths::create_dir_all(&script_dir)?;
     paths::create_dir_all(&script_out_dir)?;
@@ -735,14 +741,18 @@ fn build_work(
         // This is also the location where we provide feedback into the build
         // state informing what variables were discovered via our script as
         // well.
-        paths::write(&run_files.stdout, &output.stdout)?;
+        let stdout = match &shared_record {
+            Some(record) => record.relativize(&output.stdout),
+            None => output.stdout,
+        };
+        paths::write(&run_files.stdout, &stdout)?;
         // This mtime shift allows Cargo to detect if a source file was
         // modified in the middle of the build.
-        paths::set_file_time_no_err(run_files.stdout, timestamp);
+        paths::set_file_time_no_err(&run_files.stdout, timestamp);
         paths::write(&run_files.stderr, &output.stderr)?;
         paths::write(&run_files.root_output, paths::path2bytes(&script_out_dir)?)?;
         let parsed_output = BuildOutput::parse(
-            &output.stdout,
+            &stdout,
             library_name,
             &pkg_descr,
             &script_out_dir,
@@ -751,6 +761,15 @@ fn build_work(
             &targets,
             &msrv,
         )?;
+        if let Some(record) = &shared_record {
+            record.write(
+                &stdout,
+                &parsed_output.rerun_if_changed,
+                &parsed_output.rerun_if_env_changed,
+                &script_out_dir,
+                timestamp,
+            )?;
+        }
 
         if json_messages {
             emit_build_output(state, &parsed_output, script_out_dir.as_path(), id)?;
@@ -842,11 +861,13 @@ fn build_work(
                     Ok(())
                 });
                 let access_for_job = Arc::clone(&access);
-                job.before(Work::new(move |state| match *access_for_job.lock().unwrap() {
-                    UnitAccess::SharedReuse => reuse_work.call(state),
-                    UnitAccess::ExclusiveBuild => dirty.call(state),
-                    UnitAccess::Pending => {
-                        anyhow::bail!("unit lock decision was not initialized")
+                job.before(Work::new(move |state| {
+                    match *access_for_job.lock().unwrap() {
+                        UnitAccess::SharedReuse => reuse_work.call(state),
+                        UnitAccess::ExclusiveBuild => dirty.call(state),
+                        UnitAccess::Pending => {
+                            anyhow::bail!("unit lock decision was not initialized")
+                        }
                     }
                 }));
                 return Ok((job, Some((access, check_reuse))));

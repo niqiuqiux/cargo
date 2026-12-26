@@ -1,10 +1,11 @@
 //! Tests for `[replace]` table source replacement.
 
-use crate::prelude::*;
 use cargo_test_support::git;
 use cargo_test_support::paths;
 use cargo_test_support::registry::Package;
 use cargo_test_support::{basic_manifest, project, str};
+
+use crate::prelude::*;
 
 #[cargo_test]
 fn override_simple() {
@@ -573,7 +574,7 @@ fn override_adds_some_deps() {
 [UPDATING] git repository `[ROOTURL]/override`
 [UPDATING] `dummy-registry` index
 [LOCKING] 0 packages to highest compatible versions
-[NOTE] pass `--verbose` to see 1 unchanged dependencies behind latest
+[NOTE] pass `--verbose` to see 1 unchanged dependency behind latest
 
 "#]])
         .run();
@@ -581,7 +582,7 @@ fn override_adds_some_deps() {
         .with_stderr_data(str![[r#"
 [UPDATING] `dummy-registry` index
 [LOCKING] 0 packages to highest compatible versions
-[NOTE] pass `--verbose` to see 1 unchanged dependencies behind latest
+[NOTE] pass `--verbose` to see 1 unchanged dependency behind latest
 
 "#]])
         .run();

@@ -3,7 +3,6 @@
 //! See [the deserializer documentation](super::de)
 //! for how configuration is parsed and deserialized.
 
-use cargo_util::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
 use std::mem;
@@ -12,11 +11,11 @@ use anyhow::Context as _;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
-
-use super::key::KeyOrIdx;
-use super::{ConfigKey, Definition};
+use cargo_util::collections::HashMap;
 
 use self::ConfigValue as CV;
+use super::key::KeyOrIdx;
+use super::{ConfigKey, Definition};
 
 /// List of which configuration lists cannot be merged.
 ///
@@ -28,6 +27,7 @@ use self::ConfigValue as CV;
 /// The rule of thumb is that if a config is a path of a program,
 /// it should be added to this list.
 const NON_MERGEABLE_LISTS: &[&str] = &[
+    "alias.*",
     "credential-alias.*",
     "doc.browser",
     "host.runner",

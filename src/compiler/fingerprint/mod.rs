@@ -982,6 +982,33 @@ pub enum StaleItem {
     },
 }
 
+/// Remove hashed sources and verify every other workspace input by content.
+/// Only files outside the workspace (such as build-script outputs) remain
+/// for the caller's normal checks. Old dep-info without checksums is stale.
+fn check_shared_inputs(
+    info: &mut dep_info::RustcDepInfo,
+    dep_info: &Path,
+    own_files: &HashSet<PathBuf>,
+    pkg_root: &Path,
+    ws_root: &Path,
+    checksum_cache: &mut HashMap<PathBuf, Checksum>,
+) -> Option<StaleItem> {
+    info.files.retain(|file, _| !own_files.contains(file));
+    let in_workspace = |file: &Path| file.starts_with(ws_root) || file.starts_with(pkg_root);
+    let stale = find_stale_file(
+        &mut HashMap::default(),
+        checksum_cache,
+        dep_info,
+        info.files
+            .iter()
+            .filter(|(file, _)| in_workspace(file))
+            .map(|(file, checksum)| (file, *checksum)),
+        FingerprintMethod::Content,
+    );
+    info.files.retain(|file, _| !in_workspace(file));
+    stale
+}
+
 impl LocalFingerprint {
     /// Read the environment variable of the given env `key`, and creates a new
     /// [`LocalFingerprint::RerunIfEnvChanged`] for it. The `env_config` is used firstly
@@ -1062,8 +1089,17 @@ impl LocalFingerprint {
                 };
                 // Built by another checkout from the same package files (see
                 // `shared_units`): their content is known to match.
-                if let Some(shared_files) = shared_files {
-                    info.files.retain(|file, _| !shared_files.contains(file));
+                if let Some(shared_files) = shared_files
+                    && let Some(stale) = check_shared_inputs(
+                        &mut info,
+                        &dep_info,
+                        shared_files,
+                        pkg_root,
+                        ws_root,
+                        checksum_cache,
+                    )
+                {
+                    return Ok(Some(stale));
                 }
                 if let Some(item) = find_changed_env(
                     &info.env,
@@ -2635,14 +2671,28 @@ pub fn built_elsewhere(
                 }
             }
             if dep_info_method.is_some() {
-                // Only reuse when every file rustc read is covered by the content
-                // hash and all recorded env vars match this process.
+                // Use the same workspace input checks as the ordinary Fresh path.
                 match parse_dep_info(&pkg_root, &build_root, &ws_root, &dep_info) {
-                    Ok(Some(info)) => {
-                        if !info.files.keys().all(|f| {
-                            own_files.contains(f)
-                                || script_out_dirs.iter().any(|dir| f.starts_with(dir))
-                        }) {
+                    Ok(Some(mut info)) => {
+                        if check_shared_inputs(
+                            &mut info,
+                            &dep_info,
+                            own_files,
+                            &pkg_root,
+                            &ws_root,
+                            &mut HashMap::default(),
+                        )
+                        .is_some()
+                        {
+                            return ReuseStatus::NotReusable(
+                                "workspace input changed or unverified",
+                            );
+                        }
+                        if !info
+                            .files
+                            .keys()
+                            .all(|f| script_out_dirs.iter().any(|dir| f.starts_with(dir)))
+                        {
                             return ReuseStatus::NotReusable(
                                 "unit reads files outside its content hash",
                             );

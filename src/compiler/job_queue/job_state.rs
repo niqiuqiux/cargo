@@ -64,6 +64,7 @@ pub struct JobState<'a, 'gctx> {
     /// Exclusive unit lock pre-acquired by `DrainState` before spawning the
     /// worker thread when cross-process admission is active.
     pre_acquired_lock: RefCell<Option<PreAcquiredExclusive>>,
+    out_lock: RefCell<Option<std::fs::File>>,
 
     warning_handling: WarningHandling,
 
@@ -81,6 +82,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         lock_manager: Arc<LockManager>,
         admission_permit: Option<AdmissionPermit>,
         pre_acquired_lock: Option<PreAcquiredExclusive>,
+        out_lock: Option<std::fs::File>,
         warning_handling: WarningHandling,
     ) -> Self {
         Self {
@@ -91,6 +93,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             lock_manager,
             admission_permit: RefCell::new(admission_permit),
             pre_acquired_lock: RefCell::new(pre_acquired_lock),
+            out_lock: RefCell::new(out_lock),
             warning_handling,
             _marker: marker::PhantomData,
         }
@@ -171,6 +174,10 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             .push(Message::Finish(self.id, Artifact::Metadata, Ok(())));
     }
 
+    pub fn take_out_dir_lock(&self) -> Option<std::fs::File> {
+        self.out_lock.take()
+    }
+
     pub fn take_pre_acquired_exclusive(&self) -> Option<PreAcquiredExclusive> {
         self.pre_acquired_lock.borrow_mut().take()
     }
@@ -221,6 +228,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         // Use a DropGuard to guarantee that pre-acquired locks and admission
         // permits are released and a `Finish` message is sent even on panic.
         let on_panic = DropGuard::new((), |()| {
+            drop(self.out_lock.take());
             drop(self.pre_acquired_lock.borrow_mut().take());
             drop(self.admission_permit.borrow_mut().take());
             let err = Err(anyhow::format_err!("worker panicked"));
@@ -231,6 +239,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         // Release any unconsumed lock guard and the admission permit BEFORE
         // sending `Message::Finish(All)` so the OS slot lock is already free
         // when the scheduler wakes up.
+        drop(self.out_lock.take());
         drop(self.pre_acquired_lock.borrow_mut().take());
         drop(self.admission_permit.borrow_mut().take());
 

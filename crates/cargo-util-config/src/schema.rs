@@ -793,14 +793,11 @@ pub struct BuildDirGcConfig {
     pub enabled: Option<bool>,
     /// Build units not used for longer than this are removed.
     pub max_unused: Option<String>,
-    /// When the build-dir grows past this size, least recently used build
-    /// units are removed until it fits. `"none"` disables the size limit;
-    /// `"auto"` (the default) bounds non-incremental artifacts (`build/`,
-    /// `deps/`, `.fingerprint/`, `tmp/`) to twice the largest build within
-    /// `max-unused`, while profile-level `incremental/` caches are bounded
-    /// independently by `keep-incremental` and `max-unused`. An explicit byte
-    /// limit caps the entire build-dir (including `incremental/`), evicting
-    /// stale build artifacts before hot incremental caches.
+    /// Remove least recently used units after a build when the cache exceeds
+    /// this size. `"none"` disables the size limit. `"auto"` (the default) budgets
+    /// twice the largest recent build, excluding both profile and unit-local
+    /// incremental data. An explicit byte limit also counts incremental data.
+    /// Live units and protected test snapshots can temporarily exceed the limit.
     pub max_size: Option<String>,
     /// Build units of the build-dir every project shares, and whole project
     /// build-dirs, not used for longer than this are removed. Defaults to
@@ -821,10 +818,9 @@ pub struct BuildDirGcConfig {
     /// Maximum number of incremental session directories kept per crate name
     /// (most recently used first). Defaults to 4.
     pub keep_incremental: Option<usize>,
-    /// Whether to remove target-dir subdirectories left by stock Cargo
-    /// (`deps/`, `incremental/`, `build/`, `.fingerprint/`). Defaults to
-    /// `false` so mixed official/fork workflows never delete official caches
-    /// unexpectedly.
+    /// Allow automatic cleanup of stock Cargo directories and stale single-link
+    /// outputs with dep-info in the target directory. Defaults to `false` because
+    /// these outputs may belong to another Cargo installation.
     pub clean_foreign_outputs: Option<bool>,
 }
 

@@ -23,9 +23,9 @@
 //! * When checking freshness, the files a unit is keyed by need no mtime
 //!   check: the hash already proves they are the ones it was built from. So
 //!   a second worktree, or switching back to a branch, reuses the unit. Files
-//!   outside of them are checked by mtime as usual. Other checkouts rebuild a
-//!   unit marked `bound` or `unverified`; the one that built an `unverified`
-//!   unit checks all its files by mtime.
+//!   in the workspace outside that hash need a dep-info checksum. Other
+//!   checkouts rebuild a unit marked `bound` or `unverified`. The checkout
+//!   that built an `unverified` unit checks all its files by mtime.
 //!
 //! * A build script run depends on more than the package's files: what it
 //!   prints tells on what. [`ScriptRecord::write`] records the files and
@@ -325,7 +325,7 @@ fn set_windows_junction(link: &Path, target: &Path) -> std::io::Result<()> {
             Err(err)
         }
         Err(_) => {
-            // Caller holds `lock_out_dir`; replace a mismatched link or stale entry.
+            // Caller holds the out-dir lock; replace a mismatched link or stale entry.
             let _ = fs::remove_dir(link).or_else(|_| fs::remove_file(link));
             fs::create_dir(link)?;
             apply().inspect_err(|_| {
@@ -335,28 +335,19 @@ fn set_windows_junction(link: &Path, target: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Locks an `--out-dir` link for the duration of a compile, so two checkouts
-/// sharing it do not repoint it, or change its [`link_deps`], under each other.
-pub fn lock_out_dir(link: &Path) -> CargoResult<fs::File> {
+/// Protect both the out-dir link and its dependency links until rustc exits.
+/// Contention is retryable, other errors must reach the scheduler.
+pub fn try_lock_out_dir(link: &Path) -> CargoResult<Option<fs::File>> {
     let path = link.with_extension("lock");
     paths::create_dir_all(path.parent().expect("out-dir link has a parent"))?;
-    loop {
-        let file = open_out_dir_lock(&path)?;
-        flock::lock_exclusive(&file)
-            .with_context(|| format!("failed to lock `{}`", path.display()))?;
-        // GC may have removed the file while this waited for it.
-        if is_current_lock(&file, &path) {
-            return Ok(file);
+    let file = open_out_dir_lock(&path)?;
+    match flock::try_lock_exclusive(&file) {
+        Ok(()) => Ok(is_current_lock(&file, &path).then_some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("failed to lock `{}`", path.display()))
         }
     }
-}
-
-/// [`lock_out_dir`] for GC: `None` while a compile holds it.
-fn try_lock_out_dir(link: &Path) -> CargoResult<Option<fs::File>> {
-    let path = link.with_extension("lock");
-    let file = open_out_dir_lock(&path)?;
-    let locked = flock::try_lock_exclusive(&file).is_ok() && is_current_lock(&file, &path);
-    Ok(locked.then_some(file))
 }
 
 fn open_out_dir_lock(path: &Path) -> CargoResult<fs::File> {
@@ -390,7 +381,7 @@ pub fn dep_links_dir(link: &Path) -> PathBuf {
 const LINKED: &str = ".cargo-linked";
 
 /// Makes `dir` hold hard links to `files`, and nothing else. The caller holds
-/// [`lock_out_dir`].
+/// [`try_lock_out_dir`].
 pub fn link_deps(dir: &Path, files: &[PathBuf]) -> CargoResult<()> {
     paths::create_dir_all(dir)?;
     // First, so an interrupted Cargo leaves no link that is not listed.
@@ -423,7 +414,13 @@ pub fn collect_dep_links(dir: &Path) -> CargoResult<()> {
     let linked = fs::read(dir.join(LINKED))
         .ok()
         .and_then(|list| serde_json::from_slice::<Vec<PathBuf>>(&list).ok());
-    if !link.exists() || !linked.is_some_and(|files| files.iter().all(|f| f.exists())) {
+    // Replacing an artifact can leave a hard link to the old inode even
+    // though its source path still exists. Copies can also be regenerated.
+    let current = |file: &PathBuf| {
+        file.file_name()
+            .is_some_and(|name| same_file::is_same_file(file, dir.join(name)).unwrap_or(false))
+    };
+    if !link.exists() || !linked.is_some_and(|files| files.iter().all(current)) {
         paths::remove_dir_all(dir)?;
     }
     Ok(())
@@ -893,7 +890,7 @@ pub struct Record {
     marker: PathBuf,
     variant: PathBuf,
     checkout: String,
-    files: Arc<HashSet<PathBuf>>,
+    pub(super) files: Arc<HashSet<PathBuf>>,
     hashed_at: FileTime,
 }
 
@@ -1243,7 +1240,8 @@ mod tests {
         collect_dep_links(&dir).unwrap();
         assert!(dir.exists());
         fs::remove_file(&a).unwrap();
-        let lock = lock_out_dir(&link).unwrap();
+        fs::write(&a, "replacement").unwrap();
+        let lock = try_lock_out_dir(&link).unwrap().unwrap();
         collect_dep_links(&dir).unwrap();
         assert!(dir.exists(), "a compile uses it");
         drop(lock);

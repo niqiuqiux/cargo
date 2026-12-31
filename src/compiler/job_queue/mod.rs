@@ -251,6 +251,13 @@ struct DrainState<'gctx> {
     object_storage_outputs: BTreeSet<String>,
 }
 
+#[derive(Default)]
+struct JobResources {
+    unit: Option<PreAcquiredExclusive>,
+    out: Option<std::fs::File>,
+    permit: Option<AdmissionPermit>,
+}
+
 struct UnitLockWait {
     retry_at: Instant,
     backoff: Duration,
@@ -642,9 +649,8 @@ impl<'gctx> DrainState<'gctx> {
             return;
         }
 
-        // Unmodified stock scheduling path when cross-process admission is
-        // disabled (`CARGO_FORK_ISOLATED=1`, `build.admission.enabled = false`,
-        // or unsupported filesystem).
+        // Keep stock token requests when admission is disabled, but let
+        // other jobs pass a unit waiting for a shared output link.
         while let Some((unit, job, priority)) = self.queue.dequeue() {
             let idx = self
                 .pending_queue
@@ -656,8 +662,27 @@ impl<'gctx> DrainState<'gctx> {
             }
         }
 
-        while self.has_extra_tokens() && !self.pending_queue.is_empty() {
-            let (unit, job, _) = self.pending_queue.pop().unwrap();
+        while self.has_extra_tokens() {
+            let now = Instant::now();
+            let Some(idx) = self.pending_queue.iter().rposition(|(unit, _, _)| {
+                self.unit_lock_wait
+                    .get(unit)
+                    .is_none_or(|wait| now >= wait.retry_at)
+            }) else {
+                break;
+            };
+            let resources = match self.probe_job(idx, build_runner, None) {
+                Ok(Some(resources)) => resources,
+                Ok(None) => continue,
+                Err(e) => {
+                    if self.fail_pending_unit(idx, e, build_runner, errors) {
+                        continue;
+                    }
+                    return;
+                }
+            };
+            let (unit, job, _) = self.pending_queue.remove(idx);
+            self.unit_lock_wait.remove(&unit);
             *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
             if let Err(e) = self.note_working_on(
                 build_runner.bcx.gctx,
@@ -668,8 +693,87 @@ impl<'gctx> DrainState<'gctx> {
                 self.handle_error(&mut build_runner.bcx.gctx.shell(), errors, e);
                 return;
             }
-            self.run(&unit, job, None, None, build_runner, scope);
+            self.run(&unit, job, resources, build_runner, scope);
         }
+        // wait_for_events returns unused jobserver tokens while backing
+        // off. Request a replacement once deferred work becomes eligible.
+        if !self.has_extra_tokens()
+            && self.tokens_requested == 0
+            && self.pending_queue.iter().any(|(unit, _, _)| {
+                self.unit_lock_wait
+                    .get(unit)
+                    .is_some_and(|wait| Instant::now() >= wait.retry_at)
+            })
+        {
+            jobserver_helper.request_token();
+            self.tokens_requested += 1;
+        }
+    }
+
+    /// Probe before emitting "Compiling", touching outputs or starting a
+    /// worker. Both schedulers defer on contention. A paused job owns
+    /// neither a unit lock nor an admission permit.
+    fn probe_job(
+        &mut self,
+        idx: usize,
+        build_runner: &BuildRunner<'_, '_>,
+        permit: Option<AdmissionPermit>,
+    ) -> CargoResult<Option<JobResources>> {
+        let (unit, job, _) = &self.pending_queue[idx];
+        let mut resources = JobResources {
+            permit,
+            ..JobResources::default()
+        };
+        if job.freshness().is_fresh() {
+            return Ok(Some(resources));
+        }
+        let link = if unit.mode.is_run_custom_build() {
+            None
+        } else {
+            build_runner.files().out_dir_link(unit)
+        };
+        // Preserve stock scheduling for jobs without a shared output link
+        // when the admission controller is disabled.
+        if resources.permit.is_none() && link.is_none() {
+            return Ok(Some(resources));
+        }
+        let unit = unit.clone();
+        if let Some(spec) = job.unit_lock().cloned() {
+            match build_runner
+                .lock_manager
+                .try_acquire_unit_nonblocking(&spec)?
+            {
+                UnitReadiness::ExclusiveAcquired(pre) => resources.unit = Some(pre),
+                UnitReadiness::SharedReuse => {
+                    // No compiler will run or touch the output link.
+                    return Ok(Some(JobResources::default()));
+                }
+                UnitReadiness::Contended { stalled_reason } => {
+                    drop(resources);
+                    self.record_unit_lock_contention(
+                        &unit,
+                        &spec.lock,
+                        stalled_reason,
+                        locking::lock_wait_timeout(locking::lock_reuse_timeout()),
+                    )?;
+                    return Ok(None);
+                }
+            }
+        }
+        if let Some(link) = link {
+            let Some(file) = super::shared_units::try_lock_out_dir(&link)? else {
+                drop(resources);
+                self.record_unit_lock_contention(
+                    &unit,
+                    link.with_extension("lock").display(),
+                    None,
+                    super::layout::out_dir_lock_timeout(build_runner.bcx.ws),
+                )?;
+                return Ok(None);
+            };
+            resources.out = Some(file);
+        }
+        Ok(Some(resources))
     }
 
     fn spawn_work_with_admission<'s>(
@@ -714,7 +818,7 @@ impl<'gctx> DrainState<'gctx> {
                 self.handle_error(&mut build_runner.bcx.gctx.shell(), errors, e);
                 return;
             }
-            self.run(&unit, job, None, None, build_runner, scope);
+            self.run(&unit, job, JobResources::default(), build_runner, scope);
             fresh_ran += 1;
         }
 
@@ -748,61 +852,16 @@ impl<'gctx> DrainState<'gctx> {
                     let pending_idx = candidate_indices[candidate_pos];
                     let candidate_unit = self.pending_queue[pending_idx].0.clone();
 
-                    // Probe non-blocking unit readiness BEFORE committing
-                    // worker threads, jobserver tokens, or `Compiling` status.
-                    // If contended, immediately drop `permit` and defer this
-                    // unit so neither an admission slot nor a jobserver token
-                    // is held across unit-lock waits.
-                    let (final_permit, pre_lock) = if let Some(spec) =
-                        self.pending_queue[pending_idx].1.unit_lock().cloned()
-                    {
-                        match build_runner
-                            .lock_manager
-                            .try_acquire_unit_nonblocking(&spec)
-                        {
-                            Ok(UnitReadiness::ExclusiveAcquired(pre)) => (Some(permit), Some(pre)),
-                            Ok(UnitReadiness::SharedReuse) => {
-                                // Reuse executes no compiler; release slot immediately.
-                                drop(permit);
-                                (None, None)
-                            }
-                            Ok(UnitReadiness::Contended { stalled_reason }) => {
-                                drop(permit);
-                                if let Err(timeout_err) = self.record_unit_lock_contention(
-                                    &candidate_unit,
-                                    &spec.lock,
-                                    stalled_reason,
-                                ) {
-                                    if self.fail_pending_unit(
-                                        pending_idx,
-                                        timeout_err,
-                                        build_runner,
-                                        errors,
-                                    ) {
-                                        continue;
-                                    }
-                                    return;
-                                }
-                                // Try other non-contended pending units immediately.
+                    let resources = match self.probe_job(pending_idx, build_runner, Some(permit)) {
+                        Ok(Some(resources)) => resources,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            if self.fail_pending_unit(pending_idx, e, build_runner, errors) {
                                 continue;
                             }
-                            Err(probe_err) => {
-                                drop(permit);
-                                if self.fail_pending_unit(
-                                    pending_idx,
-                                    probe_err,
-                                    build_runner,
-                                    errors,
-                                ) {
-                                    continue;
-                                }
-                                return;
-                            }
+                            return;
                         }
-                    } else {
-                        (Some(permit), None)
                     };
-
                     self.unit_lock_wait.remove(&candidate_unit);
                     if candidate_pos == 0 {
                         self.head_mem_wait = None;
@@ -818,8 +877,7 @@ impl<'gctx> DrainState<'gctx> {
 
                     let (unit, job, _) = self.pending_queue.remove(pending_idx);
                     *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
-                    // If `note_working_on` returns Err, both `pre_lock` and
-                    // `final_permit` drop automatically via RAII.
+                    // On an error all pre-acquired resources drop here.
                     if let Err(e) = self.note_working_on(
                         build_runner.bcx.gctx,
                         build_runner.bcx.ws.root(),
@@ -829,7 +887,7 @@ impl<'gctx> DrainState<'gctx> {
                         self.handle_error(&mut build_runner.bcx.gctx.shell(), errors, e);
                         return;
                     }
-                    self.run(&unit, job, final_permit, pre_lock, build_runner, scope);
+                    self.run(&unit, job, resources, build_runner, scope);
                 }
                 CandidateAdmission::Deferred(reason) => {
                     self.record_admission_deferral(reason, head_unit);
@@ -900,11 +958,11 @@ impl<'gctx> DrainState<'gctx> {
     fn record_unit_lock_contention(
         &mut self,
         unit: &Unit,
-        lock: &locking::LockKey,
+        lock: impl std::fmt::Display,
         stalled_reason: Option<&'static str>,
+        wait_timeout: Duration,
     ) -> CargoResult<()> {
         let reuse_timeout = locking::lock_reuse_timeout();
-        let wait_timeout = locking::lock_wait_timeout(reuse_timeout);
         let entry = self
             .unit_lock_wait
             .entry(unit.clone())
@@ -1548,8 +1606,7 @@ impl<'gctx> DrainState<'gctx> {
         &mut self,
         unit: &Unit,
         job: Job,
-        admission_permit: Option<AdmissionPermit>,
-        pre_acquired_lock: Option<PreAcquiredExclusive>,
+        resources: JobResources,
         build_runner: &BuildRunner<'_, '_>,
         scope: &'s Scope<'s, '_>,
     ) {
@@ -1576,8 +1633,9 @@ impl<'gctx> DrainState<'gctx> {
                 diag_dedupe,
                 rmeta_required,
                 lock_manager,
-                admission_permit,
-                pre_acquired_lock,
+                resources.permit,
+                resources.unit,
+                resources.out,
                 warning_handling,
             );
             state.run_to_finish(job);

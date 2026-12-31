@@ -1,6 +1,7 @@
 //! Generate artifact information from unit dependencies for configuring the compiler environment.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use cargo_util::collections::{HashMap, HashSet};
 use cargo_util_schemas::core::CrateType;
@@ -10,6 +11,43 @@ use crate::compiler::unit_graph::UnitDep;
 use crate::compiler::{BuildRunner, FileFlavor, Unit};
 use crate::workspace::dependency::ArtifactKind;
 use crate::workspace::{Dependency, Target, TargetKind};
+
+/// A test may embed CARGO_BIN_EXE_* in its machine code. Both the
+/// compile-time and runtime environments must name the same stable path,
+/// including for a test previously compiled with --no-run.
+pub(super) fn test_bin(
+    runner: &BuildRunner<'_, '_>,
+    bin: &Unit,
+) -> CargoResult<(PathBuf, PathBuf)> {
+    let outputs = runner.outputs(bin)?;
+    let exe = outputs
+        .iter()
+        .find(|o| o.flavor == FileFlavor::Normal)
+        .ok_or_else(|| anyhow::anyhow!("missing executable output for {}", bin.target.name()))?;
+    let dst = runner
+        .files()
+        .build_unit_dir(bin)
+        .join("test-bin")
+        .join(exe.bin_dst().file_name().expect("binary has a file name"));
+    Ok((exe.path.clone(), dst))
+}
+
+pub(super) fn test_bin_dependencies<'a>(
+    unit: &Unit,
+    dependencies: &'a [UnitDep],
+) -> impl Iterator<Item = &'a Unit> {
+    let enabled = !crate::workspace::features::is_fork_defaults_disabled()
+        && unit.mode == super::CompileMode::Test
+        && (unit.target.is_test() || unit.target.is_bench());
+    let pkg = unit.pkg.package_id();
+    dependencies.iter().map(|dep| &dep.unit).filter(move |bin| {
+        enabled
+            && bin.target.is_bin()
+            && bin.pkg.package_id() == pkg
+            && bin.mode == super::CompileMode::Build
+            && !bin.artifact.is_true()
+    })
+}
 
 /// Return all environment variables for the given unit-dependencies
 /// if artifacts are present.
@@ -38,11 +76,17 @@ pub fn get_env(
             // For `cargo check` builds we do not uplift the CARGO_BIN_EXE_ artifacts to the
             // artifact-dir. We do not want to provide a path to a non-existent binary but we still
             // need to provide *something* so `env!("CARGO_BIN_EXE_...")` macros will compile.
-            let exe_path = build_runner
-                .files()
-                .bin_link_for_target(bin_target, unit.kind, build_runner.bcx)?
-                .map(|path| path.as_os_str().to_os_string())
-                .unwrap_or_else(|| OsString::from(format!("placeholder:{name}")));
+            let exe_path = if let Some(bin) =
+                test_bin_dependencies(unit, dependencies).find(|bin| &bin.target == bin_target)
+            {
+                test_bin(build_runner, bin)?.1.into_os_string()
+            } else {
+                build_runner
+                    .files()
+                    .bin_link_for_target(bin_target, unit.kind, build_runner.bcx)?
+                    .map(|path| path.as_os_str().to_os_string())
+                    .unwrap_or_else(|| OsString::from(format!("placeholder:{name}")))
+            };
 
             let key = format!("CARGO_BIN_EXE_{name}");
             env.insert(key, exe_path);

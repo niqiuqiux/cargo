@@ -536,6 +536,123 @@ fn write_both(p: &Project, wt: &std::path::Path, file: &str, contents: &str) {
 }
 
 #[cargo_test]
+fn worktrees_verify_workspace_inputs_even_with_older_mtimes() {
+    let (p, wt) = repo_with_worktree(r#"fn main() { println!("{}", bar::CONFIG); }"#);
+    write_both(
+        &p,
+        &wt,
+        "bar/src/lib.rs",
+        r#"pub const CONFIG: &str = include_str!("../../clippy.toml");"#,
+    );
+    write_both(&p, &wt, "clippy.toml", "one");
+    fork_cargo(&p, "run").with_stdout_data("one\n").run();
+    fork_cargo(&p, "run")
+        .cwd(&wt)
+        .with_stdout_data("one\n")
+        .with_stderr_does_not_contain("[COMPILING] bar [..]")
+        .run();
+
+    // Same length, older timestamp, different contents outside bar's package.
+    let config = wt.join("clippy.toml");
+    fs::write(&config, "two").unwrap();
+    filetime::set_file_mtime(&config, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+    fork_cargo(&p, "run")
+        .cwd(&wt)
+        .with_stdout_data("two\n")
+        .run();
+    fork_cargo(&p, "run").with_stdout_data("one\n").run();
+}
+
+#[cargo_test]
+fn clippy_argument_variants_keep_their_dependency_generations() {
+    let (p, _) = repo_with_worktree(r#"fn main() { println!("{}", bar::LINTS); }"#);
+    // Reproduce the env-dep that clippy-driver emits without requiring Clippy.
+    fs::write(
+        p.root().join("bar/src/lib.rs"),
+        r#"pub const LINTS: &str = env!("CLIPPY_ARGS");"#,
+    )
+    .unwrap();
+    for args in ["first", "second"] {
+        fork_cargo(&p, "run")
+            .env("CLIPPY_ARGS", args)
+            .with_stdout_data(format!("{args}\n"))
+            .run();
+    }
+    fork_cargo(&p, "run")
+        .env("CLIPPY_ARGS", "first")
+        .with_stderr_does_not_contain("[COMPILING] [..]")
+        .with_stdout_data("first\n")
+        .run();
+}
+
+#[cfg(any(unix, windows))]
+#[cargo_test]
+fn admission_out_dir_contention_is_bounded_before_spawning() {
+    check_contended_out_dir("true");
+}
+
+#[cfg(any(unix, windows))]
+#[cargo_test]
+fn disabled_admission_defers_out_dir_before_spawning() {
+    check_contended_out_dir("false");
+}
+
+#[cfg(any(unix, windows))]
+fn check_contended_out_dir(enabled: &str) {
+    use std::time::{Duration, Instant};
+    let (p, _) = repo_with_worktree("fn main() {}");
+    fork_cargo(&p, "check -p bar").run();
+    let profile = shared_build_dir().join("debug");
+    let lock = fs::read_dir(profile.join(".out"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "lock"))
+        .unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock)
+        .unwrap();
+    held.try_lock().unwrap();
+
+    // An edit creates a different unit using the same output link.
+    fs::write(p.root().join("bar/src/lib.rs"), "pub fn bar() -> u32 { 2 }").unwrap();
+    let log = paths::root().join("out-lock.log");
+    let mut child = fork_cargo(&p, "check -p bar")
+        .env("CARGO_BUILD_ADMISSION_ENABLED", enabled)
+        .env("__CARGO_FORK_ADMISSION_NESTED", "1")
+        .env("CARGO_BUILD_ADMISSION_MAX_JOBS", "1")
+        .env("CARGO_BUILD_ADMISSION_MEMORY", "false")
+        .env("CARGO_NESTED_LOCK_TIMEOUT_MS", "150")
+        .env("CARGO_LOCK_WAIT_TIMEOUT_MS", "60000")
+        .build_command()
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("nested build blocked on .out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stderr = fs::read_to_string(log).unwrap();
+    assert_eq!(status.code(), Some(101), "{stderr}");
+    assert!(
+        stderr.contains("timed out") && stderr.contains(".out"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Checking bar"), "{stderr}");
+    drop(held);
+    fork_cargo(&p, "check -p bar").run();
+}
+
+#[cargo_test]
 fn worktrees_share_path_independent_build_scripts() {
     let (p, wt) = repo_with_worktree("fn main() { println!(\"{}\", bar::DATA); }");
     // Watches a file outside its package by absolute path, as scripts
@@ -2492,6 +2609,13 @@ fn gc_preserves_foreign_outputs_by_default() {
     filetime::set_file_mtime(foreign_deps.join("libstale.rlib"), old).unwrap();
     filetime::set_file_mtime(&foreign_deps, old).unwrap();
 
+    let lone_bin = p.root().join("target/debug/foreign-bin");
+    let lone_dep = lone_bin.with_extension("d");
+    for path in [&lone_bin, &lone_dep] {
+        fs::write(path, "old").unwrap();
+        filetime::set_file_mtime(path, old).unwrap();
+    }
+
     // Default: foreign outputs stay untouched.
     fork_cargo(&p, "build")
         .env("CARGO_BUILD_GC_FREQUENCY", "always")
@@ -2500,6 +2624,13 @@ fn gc_preserves_foreign_outputs_by_default() {
         foreign_deps.is_dir(),
         "foreign target/debug/deps must be preserved by default"
     );
+
+    assert!(lone_bin.exists() && lone_dep.exists());
+    fork_cargo(&p, "build")
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .env("CARGO_BUILD_GC_CLEAN_FOREIGN_OUTPUTS", "false")
+        .run();
+    assert!(lone_bin.exists() && lone_dep.exists());
 
     // Explicit opt-in removes stale foreign outputs.
     fork_cargo(&p, "build")
@@ -2510,6 +2641,8 @@ fn gc_preserves_foreign_outputs_by_default() {
         !foreign_deps.exists(),
         "explicit clean-foreign-outputs=true should remove stale foreign dirs"
     );
+    #[cfg(unix)]
+    assert!(!lone_bin.exists() && !lone_dep.exists());
 }
 
 /// When a transitive dependency (`bar`) reads `option_env!` and rebuilds with a
@@ -2998,6 +3131,21 @@ fn test_execution_survives_concurrent_superseded_gc() {
         .collect();
     assert!(!old_units.is_empty(), "expected compiled bar unit dirs");
 
+    // Only runtime leases are held here. Every destructive clean must
+    // refuse before it can remove a unit, a snapshot, or a lock file.
+    for args in [
+        "clean",
+        "clean -p bar",
+        "clean --profile dev",
+        "clean --doc",
+    ] {
+        fork_cargo(&p, args)
+            .with_status(101)
+            .with_stderr_contains("[ERROR] cannot clean [..] while another build, test or cleanup is using this project")
+            .run();
+    }
+    fork_cargo(&p, "clean --dry-run").run();
+
     // Plant an unprotected stale sibling unit as a GC control to prove GC runs.
     let control_stale = bar_build.join("0000000000000000");
     fs::create_dir_all(&control_stale).unwrap();
@@ -3051,6 +3199,8 @@ fn test_execution_survives_concurrent_superseded_gc() {
         old_units.iter().any(|u| !u.exists()),
         "old test units should become reclaimable once cargo test releases its leases"
     );
+    fork_cargo(&p, "clean").run();
+    assert!(!ws_build_dir.exists());
 }
 
 /// Editing ONLY `z_second.rs` (keeping `lib.rs` untouched so `z_second` keeps
@@ -4172,4 +4322,110 @@ fn overridden_build_scripts_stay_fresh() {
             .with_stderr_does_not_contain("[DIRTY] [..]")
             .run();
     }
+}
+
+#[cargo_test]
+fn test_bin_exe_survives_same_unit_rebuild() {
+    let p = project()
+        .file("src/main.rs", r#"fn main() { println!("{}", env!("BIN_VERSION")); }"#)
+        .file("tests/launch.rs", r#"
+            #[test]
+            fn launch() {
+                const BIN: &str = env!("CARGO_BIN_EXE_foo");
+                assert_eq!(BIN, std::env::var("CARGO_BIN_EXE_foo").unwrap());
+                let barrier = std::path::PathBuf::from(std::env::var_os("BARRIER").unwrap());
+                if !barrier.join("ready").exists() {
+                    std::fs::write(barrier.join("ready"), "").unwrap();
+                    let start = std::time::Instant::now();
+                    while !barrier.join("done").exists() {
+                        assert!(start.elapsed().as_secs() < 45);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+                let out = std::process::Command::new(BIN).output().unwrap();
+                assert!(out.status.success());
+                assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), std::env::var("BIN_VERSION").unwrap());
+            }
+        "#)
+        .build();
+
+    let barrier = paths::root();
+    let run = "test --test launch";
+    fork_cargo(&p, "test --test launch --no-run")
+        .env("BIN_VERSION", "one")
+        .run();
+    let log = barrier.join("test-bin.log");
+    let mut child = fork_cargo(&p, run)
+        .env("BIN_VERSION", "one")
+        .env("BARRIER", &barrier)
+        .build_command()
+        .stderr(fs::File::create(&log).unwrap())
+        .stdout(fs::File::options().append(true).open(&log).unwrap())
+        .spawn()
+        .unwrap();
+    cargo_test_support::retry(600, || {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "{}",
+            fs::read_to_string(&log).unwrap()
+        );
+        barrier.join("ready").exists().then_some(())
+    });
+    fork_cargo(&p, "run")
+        .env("BIN_VERSION", "two")
+        .with_stdout_data("two\n")
+        .run();
+    fs::write(barrier.join("done"), "").unwrap();
+    wait_for_builds(&mut [child], || print_log_tails(&[("launch", log)]));
+    // The next test can refresh the link after the first test released it.
+    fork_cargo(&p, run)
+        .env("BIN_VERSION", "two")
+        .env("BARRIER", &barrier)
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn doctest_snapshot_copy_errors_are_reported() {
+    let p = project()
+        .file(
+            "src/lib.rs",
+            "/// ```\n/// assert!(true);\n/// ```\npub fn foo() {}",
+        )
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::os::unix::fs::symlink("missing", out.join("broken")).unwrap();
+                println!("cargo:rustc-link-search=native={}", out.display());
+            }
+        "#,
+        )
+        .build();
+    fork_cargo(&p, "test --doc")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] failed to snapshot [..]broken[..]")
+        .run();
+}
+
+#[cargo_test]
+fn doc_targets_do_not_share_a_unit_lock() {
+    let p = project()
+        .file("src/lib.rs", "pub fn lib() {}")
+        .file("src/bin/tool.rs", "fn main() {}")
+        .build();
+    fork_cargo(&p, "doc -j2 --no-deps").run();
+    let pkg = shared_build_dir().join("debug/build/foo");
+    let mut docs = Vec::new();
+    for unit in fs::read_dir(pkg).unwrap().flatten() {
+        let dir = unit.path().join("fingerprint");
+        for file in ["doc-lib-foo", "doc-bin-tool"] {
+            if dir.join(file).exists() {
+                docs.push(unit.path().join(".lock"));
+            }
+        }
+    }
+    assert_eq!(docs.len(), 2, "{docs:?}");
+    assert_ne!(docs[0], docs[1]);
 }

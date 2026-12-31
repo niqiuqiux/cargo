@@ -43,6 +43,7 @@ mod dependency_queue;
 pub mod diagnostic_server;
 pub mod edit_distance;
 pub mod errors;
+pub(crate) mod file_size;
 pub mod flock;
 pub mod frontmatter;
 pub mod graph;

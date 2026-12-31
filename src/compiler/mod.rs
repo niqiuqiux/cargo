@@ -634,7 +634,9 @@ fn rustc(
         // Held until rustc is done with the link.
         let _out_dir_lock = match &out_dir_link {
             Some(link) => {
-                let lock = shared_units::lock_out_dir(link)?;
+                let lock = state
+                    .take_out_dir_lock()
+                    .context("missing pre-acquired out-dir lock")?;
                 shared_units::point_out_dir(link, &root)?;
                 if let Some((dir, files)) = &dep_links {
                     shared_units::link_deps(dir, files)?;
@@ -743,6 +745,7 @@ fn rustc(
                 // Do not track source files in the fingerprint for registry dependencies.
                 is_local,
                 &env_config,
+                shared_record.as_ref().map(|r| (&*r.files, timestamp)),
             )
             .with_context(|| {
                 internal(format!(
@@ -1715,6 +1718,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
                 // Should we track source file for doc gen?
                 is_local,
                 &env_config,
+                None,
             )
             .with_context(|| {
                 internal(format_args!(

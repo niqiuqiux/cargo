@@ -149,8 +149,32 @@ pub fn project_lock_path(build_root: &Path) -> Option<PathBuf> {
     Some(parent.join(format!(".{name}.project-lock")))
 }
 
-/// Takes the lock that lets one Cargo at a time build a checkout, plus a
-/// shared project-level GC coordination lock outside the build-dir.
+/// Coordinate every fork build (including coarse locking) with clean and GC.
+/// Take this before creating the removable directories or taking inner locks.
+pub fn lock_project(ws: &Workspace<'_>, clean: bool) -> CargoResult<Option<FileLock>> {
+    if crate::workspace::features::is_fork_defaults_disabled() {
+        return Ok(None);
+    }
+    let root = ws.build_dir();
+    let Some(path) = project_lock_path(root.as_path_unlocked()) else {
+        anyhow::bail!("cannot determine project lock for `{}`", root.display());
+    };
+    let parent = Filesystem::new(path.parent().unwrap().to_path_buf());
+    let name = path.file_name().unwrap().to_str().unwrap();
+    if clean {
+        let Some(lock) = parent.try_open_rw_exclusive_create(name)? else {
+            anyhow::bail!(
+                "cannot clean `{}` while another build, test or cleanup is using this project",
+                root.display()
+            );
+        };
+        Ok(Some(lock))
+    } else {
+        lock_shared_maybe_bounded(ws, &parent, name, "project build directory").map(Some)
+    }
+}
+
+/// Takes the lock that lets one Cargo at a time build a checkout.
 ///
 /// Fine-grain locking lets Cargos of one build-dir hold shared locks on
 /// their units and take exclusive ones on the units they rebuild. Two Cargos
@@ -161,11 +185,8 @@ pub fn project_lock_path(build_root: &Path) -> Option<PathBuf> {
 ///
 /// Returns `None` when fine-grain locking is off (the build-dir lock is
 /// exclusive then) or the build-dir is on NFS. Otherwise returns the checkout
-/// lock path, the checkout lock (`None` when a parent Cargo holds it), and an
-/// optional shared project lock held for the lifetime of the build.
-pub fn lock_checkout(
-    ws: &Workspace<'_>,
-) -> CargoResult<Option<(PathBuf, Option<FileLock>, Option<FileLock>)>> {
+/// lock path and checkout lock (`None` when a parent Cargo holds it).
+pub fn lock_checkout(ws: &Workspace<'_>) -> CargoResult<Option<(PathBuf, Option<FileLock>)>> {
     if !ws.gctx().cli_unstable().fine_grain_locking {
         return Ok(None);
     }
@@ -182,30 +203,14 @@ pub fn lock_checkout(
     if is_on_nfs_mount(build_root.as_path_unlocked()) {
         return Ok(None);
     }
-    let project_lock = if !crate::workspace::features::is_fork_defaults_disabled() {
-        if let Some(lock_path) = project_lock_path(build_root.as_path_unlocked()) {
-            let parent = Filesystem::new(lock_path.parent().unwrap().to_path_buf());
-            let name = lock_path.file_name().unwrap().to_str().unwrap();
-            Some(lock_shared_maybe_bounded(
-                ws,
-                &parent,
-                name,
-                "project build directory",
-            )?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
     let root = try_canonicalize(ws.root()).unwrap_or_else(|_| ws.root().to_path_buf());
     let name = format!(".cargo-checkout-lock-{}", short_hash(&root));
     let path = build_root.as_path_unlocked().join(&name);
     if ws.gctx().get_env_os(CHECKOUT_LOCK_ENV) == Some(path.as_os_str()) {
-        return Ok(Some((path, None, project_lock)));
+        return Ok(Some((path, None)));
     }
     let lock = lock_exclusive_maybe_bounded(ws, &build_root, &name, "checkout")?;
-    Ok(Some((path, Some(lock), project_lock)))
+    Ok(Some((path, Some(lock))))
 }
 
 /// Returns `true` when this Cargo was spawned from a build script or proc macro
@@ -232,6 +237,16 @@ fn nested_lock_timeout(ws: &Workspace<'_>) -> std::time::Duration {
         .and_then(|s| s.parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_NESTED_LOCK_TIMEOUT)
+}
+
+/// Out-dir links may be shared by different units of one project.
+pub(super) fn out_dir_lock_timeout(ws: &Workspace<'_>) -> std::time::Duration {
+    let timeout = super::locking::lock_wait_timeout(super::locking::lock_reuse_timeout());
+    if is_nested_under_admission(ws) {
+        timeout.min(nested_lock_timeout(ws))
+    } else {
+        timeout
+    }
 }
 
 fn lock_exclusive_maybe_bounded(

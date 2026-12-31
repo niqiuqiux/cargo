@@ -18,16 +18,15 @@
 //!    * leftovers from the old layout (`deps/`, `.fingerprint/`,
 //!      `build/<pkg>-<hash>/`),
 //!
-//!    * entries of `tmp/` (`CARGO_TARGET_TMPDIR`, which tests write to and
-//!      nothing cleans) unused for `build.gc.max-unused`,
+//!    * entries of `tmp/` (`CARGO_TARGET_TMPDIR`) and abandoned test staging
+//!      directories unused for `build.gc.max-unused`. Test snapshots also
+//!      have a grace period from the first observation of an unlocked lock,
 //!
 //!    then keeps removing the least recently used ones while the build-dir is
 //!    larger than `build.gc.max-size`.
-//! 3. In the same pass, removes the binaries and libraries in the target-dir
-//!    (`./target/<profile>/`) that no build unit holds any more: they are
-//!    hard links to a unit's outputs, so they cost nothing until the unit is
-//!    collected, and then keep its whole size alive. Only files unchanged for
-//!    `build.gc.max-unused` are removed; a build links them again.
+//! 3. With `build.gc.clean-foreign-outputs = true`, remove single-link
+//!    target binaries and libraries with dep-info after `build.gc.max-unused`.
+//!    A single link cannot distinguish a stale fork output from stock Cargo.
 //!
 //! The build-dir shared by all projects for registry and git dependencies
 //! (see [`Workspace::shared_deps_dir`]) is collected the same way, after the
@@ -91,12 +90,13 @@ use crate::compiler::fingerprint;
 use crate::compiler::layout::project_lock_path;
 use crate::compiler::locking::{GC_LOCK_FILE, is_gc_lock_file, unit_gc_lock_path};
 use crate::compiler::shared_units::{self, OUT_LINKS_DIR, VARIANTS_DIR};
+use crate::util::file_size::FileId;
 use crate::util::flock;
 use crate::util::time_span::maybe_parse_time_span;
 use crate::util::{CargoResult, HumanBytes};
 use crate::workspace::features;
 use crate::workspace::gc::parse_human_size;
-use cargo_util::collections::HashSet;
+use cargo_util::collections::{HashMap, HashSet};
 
 /// Marker touched in every build unit used by a build.
 const LAST_USE_FILE: &str = ".cargo-last-use";
@@ -297,11 +297,12 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
     let root = build_runner.bcx.ws.build_dir().into_path_unlocked();
     collect_superseded(build_runner, &live)?;
     record_variants(build_runner)?;
+    let mut usage = DiskUsage::default();
     let live_bytes = live
         .iter()
         .filter(|d| d.starts_with(&root))
-        .map(|d| cargo_util::du(d, &[]).unwrap_or(0))
-        .sum();
+        .map(|d| usage.unit_artifacts(d))
+        .sum::<CargoResult<u64>>()?;
     let largest_build = record_build_size(&root, live_bytes, settings.max_unused)?;
 
     let Some(frequency) = settings.frequency else {
@@ -350,7 +351,6 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
         if dir == root {
             collect_variants(&root, settings.shared_max_unused)?;
             let target_dir = ws.target_dir().into_path_unlocked();
-            collect_orphan_outputs(&target_dir, settings.max_unused, &mut removed)?;
             if settings.clean_foreign_outputs && !root.starts_with(&target_dir) {
                 let active_target_locks: HashSet<PathBuf> = files
                     .layouts()
@@ -359,6 +359,7 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
                 collect_foreign_outputs(
                     &target_dir,
                     FOREIGN_OUTPUTS_MAX_UNUSED,
+                    settings.max_unused,
                     &active_target_locks,
                     &mut removed,
                 )?;
@@ -469,12 +470,17 @@ fn collect_superseded(
             &unit.rustflags,
             &unit.rustdocflags,
             build_runner.bcx.extra_args_for(unit),
+            build_runner.clippy_args(unit),
         )));
         if fs::read_to_string(dir.join(SLOT_FILE)).ok().as_deref() != Some(&slot) {
             paths::write(dir.join(SLOT_FILE), &slot)?;
         }
         let users_file = dir.join(USERS_FILE);
-        let users = fs::read_to_string(&users_file).unwrap_or_default();
+        let users = match fs::read_to_string(&users_file) {
+            Ok(users) => users,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
         if !users.lines().any(|u| u == checkout) {
             paths::append(&users_file, format!("{checkout}\n").as_bytes())?;
         }
@@ -487,9 +493,14 @@ fn collect_superseded(
             {
                 continue;
             }
-            let users = fs::read_to_string(sibling.join(USERS_FILE)).unwrap_or_default();
-            if users.lines().all(|u| u == checkout) {
-                remove(&sibling, Some(pkg_dir), &mut removed)?;
+            // A second checkout may have finished building this unit
+            // between enumeration and locking. Re-read ownership under lock.
+            let ours = || {
+                fs::read_to_string(sibling.join(SLOT_FILE)).ok().as_deref() == Some(&slot)
+                    && used_only_by(&sibling, &checkout)
+            };
+            if ours() {
+                remove_if(&sibling, Some(pkg_dir), &mut removed, ours)?;
             }
         }
     }
@@ -504,6 +515,12 @@ fn collect_superseded(
         }
     }
     Ok(())
+}
+
+/// Missing, unreadable, empty and truncated records never prove ownership.
+fn used_only_by(unit: &Path, checkout: &str) -> bool {
+    fs::read_to_string(unit.join(USERS_FILE))
+        .is_ok_and(|users| users.ends_with('\n') && users.lines().all(|u| u == checkout))
 }
 
 /// Writes [`VARIANT_FILE`] in every unit of this build that is in the shared
@@ -578,6 +595,16 @@ impl Candidate {
         }
     }
 
+    fn remove(&self, removed: &mut Removed) -> CargoResult<u64> {
+        if self.is_incremental {
+            remove_incremental(&self.path, removed)
+        } else if self.package.is_none() && is_test_snapshot(&self.path) {
+            remove_snapshot(&self.path, removed)
+        } else {
+            remove(&self.path, self.package.as_deref(), removed)
+        }
+    }
+
     fn incremental(path: PathBuf, last_use: FileTime) -> Candidate {
         Candidate {
             path,
@@ -586,6 +613,113 @@ impl Candidate {
             is_incremental: true,
         }
     }
+}
+
+/// Count hard links once across the whole measurement (including test
+/// executables shared between unit outputs and snapshots). Like clean, use
+/// logical bytes, not filesystem block counts.
+#[derive(Default)]
+struct DiskUsage {
+    links: HashMap<FileId, HardLinks>,
+}
+
+struct HardLinks {
+    in_tree: u64,
+    on_disk: u64,
+    bytes: u64,
+}
+
+impl DiskUsage {
+    /// The budget counts an inode once within its roots. The freed-space
+    /// report must also account for links *outside* those roots.
+    fn reclaimable(&self, logical: u64) -> u64 {
+        self.links
+            .values()
+            .filter(|links| links.in_tree < links.on_disk)
+            .fold(logical, |n, links| n.saturating_sub(links.bytes))
+    }
+
+    /// Debit a measured inode only after its last in-budget link is gone.
+    fn debit(&mut self, removed: Self, mut bytes: u64) -> u64 {
+        for (id, links) in removed.links {
+            if let Some(existing) = self.links.get_mut(&id) {
+                existing.in_tree = existing.in_tree.saturating_sub(links.in_tree);
+                if existing.in_tree != 0 {
+                    bytes = bytes.saturating_sub(links.bytes);
+                }
+            }
+        }
+        bytes
+    }
+
+    fn tree(&mut self, dir: &Path, skip_incremental_at: Option<usize>) -> CargoResult<u64> {
+        let mut bytes = 0;
+        let entries = walkdir::WalkDir::new(dir)
+            .follow_root_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                Some(e.depth()) != skip_incremental_at || e.file_name() != "incremental"
+            });
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e)
+                    if e.io_error()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if entry.file_type().is_file() {
+                let meta = match fs::symlink_metadata(entry.path()) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if let Some((id, nlink)) = FileId::new_with_link_count(&meta, entry.path())
+                    && nlink > 1
+                {
+                    let links = self.links.entry(id).or_insert(HardLinks {
+                        in_tree: 0,
+                        on_disk: nlink,
+                        bytes: meta.len(),
+                    });
+                    links.in_tree += 1;
+                    if links.in_tree > 1 {
+                        continue;
+                    }
+                }
+                bytes += meta.len();
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn unit_artifacts(&mut self, unit: &Path) -> CargoResult<u64> {
+        // Never exclude a build script output named `out/incremental`.
+        self.tree(unit, Some(1))
+    }
+
+    fn profile(&mut self, profile: &Path, auto: bool) -> CargoResult<u64> {
+        // build/<package>/<unit>/incremental is at depth three below build.
+        let mut bytes = self.tree(&profile.join("build"), auto.then_some(3))?;
+        for name in ["deps", ".fingerprint"] {
+            bytes += self.tree(&profile.join(name), None)?;
+        }
+        if !auto {
+            bytes += self.tree(&profile.join("incremental"), None)?;
+        }
+        Ok(bytes)
+    }
+}
+
+fn incremental_dirs(parent: &Path) -> CargoResult<Vec<PathBuf>> {
+    let root = parent.join("incremental");
+    if root.is_symlink() {
+        return Ok(Vec::new());
+    }
+    read_dirs(&root)
 }
 
 /// Collects one workspace's build-dir, all its targets and profiles together.
@@ -603,6 +737,7 @@ fn collect(
     let profiles = profile_dirs(root)?;
     let mut candidates = Vec::new();
     for profile in &profiles {
+        let mut incremental_dirs_in_profile = incremental_dirs(profile)?;
         for pkg in read_dirs(&profile.join("build"))? {
             if is_legacy_unit_dir(&pkg) {
                 candidates.push(Candidate {
@@ -615,6 +750,9 @@ fn collect(
             }
             let mut units = Vec::new();
             for unit in read_dirs(&pkg)? {
+                // Checkout-local units keep incremental sessions inside
+                // their unit. Budget them even when the artifact is live.
+                incremental_dirs_in_profile.extend(incremental_dirs(&unit)?);
                 let last_use =
                     mtime(&unit.join(LAST_USE_FILE)).max(mtime(&unit.join("fingerprint")));
                 units.push((unit, last_use));
@@ -637,7 +775,7 @@ fn collect(
         // rustc names these after the crate's `StableCrateId`, which Cargo does
         // not know, so they are aged by when rustc last wrote a session into
         // them. Anything written during this build belongs to it.
-        let mut incremental = read_dirs(&profile.join("incremental"))?
+        let mut incremental = incremental_dirs_in_profile
             .into_iter()
             .map(|dir| {
                 let last_use = newest_child_mtime(&dir);
@@ -650,6 +788,7 @@ fn collect(
         let mut kept_for_crate = 0usize;
         let mut last_crate: Option<&str> = None;
         for (dir, last_use) in &incremental {
+            collect_abandoned_sessions(dir, removed)?;
             let name = crate_name(dir);
             if last_crate != Some(name) {
                 last_crate = Some(name);
@@ -676,87 +815,60 @@ fn collect(
 
     // `CARGO_TARGET_TMPDIR`: tests write there and nothing else cleans it.
     let tmp = root.join("tmp");
-    tmp_candidates(&tmp, TMP_DEPTH, settings.max_unused, &mut candidates)?;
+    temporary_candidates(root, settings.max_unused, &mut candidates, removed)?;
 
     candidates.sort_by_key(|c| c.last_use);
     let mut kept = Vec::with_capacity(candidates.len());
     for c in candidates {
         if age(c.last_use) > settings.max_unused {
-            if c.is_incremental {
-                remove_incremental(&c.path, removed)?;
-            } else {
-                remove(&c.path, c.package.as_deref(), removed)?;
-            }
+            c.remove(removed)?;
         } else {
             kept.push(c);
         }
     }
 
+    // Auto compares artifacts only, using exactly the same exclusions as
+    // the recorded live graph. An explicit limit covers both incremental
+    // layouts as well. Prefer evicting stale units to hot incremental data.
     let mut over_budget = false;
-    match settings.max_size {
-        MaxSize::None => {}
-        MaxSize::Auto => {
-            // `largest_build` measures non-incremental build units, so compare
-            // it only against non-incremental directories. Hot incremental dirs
-            // are bounded independently by `keep_incremental` and `max_unused`,
-            // avoiding hourly eviction of large monolith incremental caches.
-            let max_size = largest_build * 2;
-            let mut total = 0;
-            for profile in &profiles {
-                for name in ["build", "deps", ".fingerprint"] {
-                    let dir = profile.join(name);
-                    if dir.is_dir() {
-                        total += cargo_util::du(&dir, &[])?;
-                    }
-                }
-            }
-            if tmp.is_dir() {
-                total += cargo_util::du(&tmp, &[])?;
-            }
-            debug!(
-                "build-dir {} artifacts are {total} bytes (auto limit {max_size})",
-                root.display()
-            );
-            for c in kept.into_iter().filter(|c| !c.is_incremental) {
-                if total <= max_size {
-                    break;
-                }
-                total = total.saturating_sub(remove(&c.path, c.package.as_deref(), removed)?);
-            }
-            over_budget = total > max_size;
+    let budget = match settings.max_size {
+        MaxSize::None => None,
+        MaxSize::Auto => Some(largest_build.saturating_mul(2)),
+        MaxSize::Bytes(bytes) => Some(bytes),
+    };
+    if let Some(max_size) = budget {
+        let auto = settings.max_size == MaxSize::Auto;
+        let mut usage = DiskUsage::default();
+        let mut total = usage.tree(&tmp, None)? + usage.tree(&root.join(TEST_STAGING), None)?;
+        for profile in &profiles {
+            total += usage.profile(profile, auto)?;
         }
-        MaxSize::Bytes(max_size) => {
-            let mut total = 0;
-            for profile in &profiles {
-                for name in ["build", "incremental", "deps", ".fingerprint"] {
-                    let dir = profile.join(name);
-                    if dir.is_dir() {
-                        total += cargo_util::du(&dir, &[])?;
-                    }
-                }
+        debug!(
+            "build-dir {} is {total} bytes (limit {max_size})",
+            root.display()
+        );
+        usage.links.retain(|_, links| links.in_tree > 1);
+        kept.sort_by_key(|c| (c.is_incremental, c.last_use));
+        for c in kept {
+            if total <= max_size || (auto && c.is_incremental) {
+                break;
             }
-            if tmp.is_dir() {
-                total += cargo_util::du(&tmp, &[])?;
+            // Reproduce the budget's scope for this candidate. In Auto
+            // mode an embedded incremental cache earns no artifact credit.
+            let mut candidate = DiskUsage::default();
+            let charged = if auto && c.package.is_some() && c.path.join("incremental").is_dir() {
+                candidate.unit_artifacts(&c.path)?
+            } else if !usage.links.is_empty() {
+                candidate.tree(&c.path, None)?
+            } else {
+                u64::MAX
+            };
+            let deleted = c.remove(removed)?;
+            if deleted > 0 {
+                total = total.saturating_sub(usage.debit(candidate, deleted.min(charged)));
             }
-            debug!(
-                "build-dir {} is {total} bytes (limit {max_size})",
-                root.display()
-            );
-            // Evict stale build artifacts before hot incremental caches.
-            kept.sort_by_key(|c| (c.is_incremental, c.last_use));
-            for c in kept {
-                if total <= max_size {
-                    break;
-                }
-                let freed = if c.is_incremental {
-                    remove_incremental(&c.path, removed)?
-                } else {
-                    remove(&c.path, c.package.as_deref(), removed)?
-                };
-                total = total.saturating_sub(freed);
-            }
-            over_budget = total > max_size;
         }
+        over_budget = total > max_size;
     }
 
     // Clean up orphaned per-unit GC lock files and drop empty package dirs.
@@ -858,6 +970,148 @@ fn drop_empty_package_with_file(pkg: &Path, file: fs::File) -> CargoResult<()> {
 /// `tmp/cit/testsuite/<module>/<test>`), and only some of them run again.
 const TMP_DEPTH: usize = 4;
 
+/// The parent owns snapshot.lock. Its death can leave a test child alive.
+/// Start the grace period on the first *unlocked observation*, even when
+/// the test started days ago. A marker survives separate Cargo invocations.
+const SNAPSHOT_GRACE: Duration = Duration::from_secs(60 * 60);
+const ORPHAN_MARKER: &str = ".cargo-gc-orphaned";
+pub(super) const TEST_STAGING: &str = ".cargo-test-staging";
+
+fn is_test_snapshot(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.starts_with(".cargo-test-run-"))
+}
+
+/// Check the lock both when scanning and at removal. Never treat an I/O
+/// error or a changed lock identity as evidence of an abandoned snapshot.
+fn expired_snapshot_lock(path: &Path, removed: &mut Removed) -> CargoResult<Option<fs::File>> {
+    let lock = path.join("snapshot.lock");
+    let marker = path.join(ORPHAN_MARKER);
+    let file = match fs::symlink_metadata(&lock) {
+        Ok(meta) if meta.is_file() => fs::OpenOptions::new().read(true).write(true).open(&lock)?,
+        // An interruption between tempdir creation and opening snapshot.lock
+        // can only leave an uninitialized staging directory. Never invent a
+        // missing lock for a published test.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|n| n == TEST_STAGING)
+                && fs::metadata(path)?
+                    .modified()?
+                    .elapsed()
+                    .unwrap_or_default()
+                    >= SNAPSHOT_GRACE
+                && fs::read_dir(path)?.next().is_none() =>
+        {
+            fs::File::create_new(&lock)?
+        }
+        _ => return Ok(None),
+    };
+    match flock::try_lock_exclusive(&file) {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            // A new holder invalidates any previous observation. A competing
+            // collector can at worst postpone reclamation by another grace.
+            let _ = fs::remove_file(&marker);
+            removed.skipped_in_use = true;
+            return Ok(None);
+        }
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    if !super::locking::is_current_lock(&file, &lock) {
+        return Ok(None);
+    }
+    match fs::symlink_metadata(&marker) {
+        Ok(meta)
+            if meta.is_file()
+                && meta.modified()?.elapsed().unwrap_or_default() >= SNAPSHOT_GRACE =>
+        {
+            Ok(Some(file))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::File::create_new(marker)?;
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Apply one policy to published snapshots and to staging (which can also
+/// host a running test if the publication rename failed).
+fn snapshot_dirs(root: &Path) -> CargoResult<Vec<PathBuf>> {
+    let mut snapshots = Vec::new();
+    for name in ["tmp", TEST_STAGING] {
+        let parent = root.join(name);
+        if parent.is_symlink() {
+            continue;
+        }
+        snapshots.extend(
+            read_dirs(&parent)?
+                .into_iter()
+                .filter(|p| is_test_snapshot(p)),
+        );
+    }
+    Ok(snapshots)
+}
+
+fn temporary_candidates(
+    root: &Path,
+    max_unused: Duration,
+    candidates: &mut Vec<Candidate>,
+    removed: &mut Removed,
+) -> CargoResult<()> {
+    for path in snapshot_dirs(root)? {
+        match expired_snapshot_lock(&path, removed) {
+            Ok(Some(lock)) => {
+                // This file predates the GC marker, which must not reset
+                // max-unused or reorder old snapshots in the LRU.
+                let last_use = FileTime::from_last_modification_time(&lock.metadata()?);
+                candidates.push(Candidate::new(path, last_use));
+            }
+            Ok(None) => {}
+            Err(e) => debug!("build.gc skipping snapshot {}: {e}", path.display()),
+        }
+    }
+    let tmp = root.join("tmp");
+    if !tmp.is_symlink() {
+        tmp_candidates(&tmp, TMP_DEPTH, max_unused, candidates)?;
+    }
+    Ok(())
+}
+
+/// Move the whole snapshot out of the test's namespace under its original
+/// lock. An interrupted deletion leaves an ordinary, collectible tmp entry.
+fn remove_snapshot(path: &Path, removed: &mut Removed) -> CargoResult<u64> {
+    let Some(file) = expired_snapshot_lock(path, removed)? else {
+        return Ok(0);
+    };
+    let tmp = path.parent().unwrap().parent().unwrap().join("tmp");
+    paths::create_dir_all(&tmp)?;
+    if tmp.is_symlink() {
+        return Ok(0);
+    }
+    let trash = tempfile::Builder::new()
+        .prefix(".cargo-test-trash-")
+        .tempdir_in(tmp)?;
+    let target = trash.path().join("snapshot");
+    if let Err(e) = fs::rename(path, &target) {
+        debug!("build.gc skipping snapshot {}: {e}", path.display());
+        return Ok(0);
+    }
+    drop(file);
+    let mut usage = DiskUsage::default();
+    let size = usage.tree(&target, None)?;
+    trash.close()?;
+    if size > 0 {
+        removed.count += 1;
+        removed.bytes += usage.reclaimable(size);
+    }
+    Ok(size)
+}
+
 /// Adds the directories in `dir` that nothing was written to for
 /// `max_unused`; looks into the others, `depth` levels at most. Files are
 /// left alone: a directory holding only stale files goes as a whole.
@@ -868,6 +1122,10 @@ fn tmp_candidates(
     candidates: &mut Vec<Candidate>,
 ) -> CargoResult<()> {
     for entry in read_dirs(dir)? {
+        if is_test_snapshot(&entry) {
+            // Snapshots are considered as a whole by temporary_candidates.
+            continue;
+        }
         let last_use = newest_mtime_within(&entry, max_unused);
         if age(last_use) > max_unused {
             candidates.push(Candidate::new(entry, last_use));
@@ -931,7 +1189,7 @@ fn remove_superseded_variants(
 /// instead (another file system), every output has a single link; a build
 /// links those it still needs again.
 fn collect_orphan_outputs(
-    target_dir: &Path,
+    profile: &Path,
     max_unused: Duration,
     removed: &mut Removed,
 ) -> CargoResult<()> {
@@ -939,55 +1197,43 @@ fn collect_orphan_outputs(
     {
         use std::os::unix::fs::MetadataExt;
 
-        // A profile dir is where Cargo keeps its `.cargo-lock`.
-        let mut profiles = Vec::new();
-        for dir in read_dirs(target_dir)? {
-            if dir.join(".cargo-lock").is_file() {
-                profiles.push(dir);
-            } else {
-                profiles.extend(
-                    read_dirs(&dir)?
-                        .into_iter()
-                        .filter(|d| d.join(".cargo-lock").is_file()),
-                );
+        for dir in [profile.to_path_buf(), profile.join("examples")] {
+            if dir.is_symlink() {
+                continue;
             }
-        }
-        for profile in profiles {
-            for dir in [profile.clone(), profile.join("examples")] {
-                let Ok(entries) = fs::read_dir(&dir) else {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
                     continue;
                 };
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let Ok(meta) = fs::symlink_metadata(&path) else {
-                        continue;
-                    };
-                    if !meta.is_file()
-                        || meta.nlink() != 1
-                        || path.extension().is_some_and(|e| e == "d")
-                        || age(FileTime::from_last_modification_time(&meta)) <= max_unused
-                    {
-                        continue;
-                    }
-                    // Only what Cargo put there: an output has its dep-info.
-                    let Some(stem) = path.file_stem() else {
-                        continue;
-                    };
-                    let dep_info = dir.join(stem).with_extension("d");
-                    if !dep_info.is_file() {
-                        continue;
-                    }
-                    debug!("build.gc removing orphan output {}", path.display());
-                    paths::remove_file(&path)?;
-                    removed.count += 1;
-                    removed.bytes += meta.len();
-                    let _ = fs::remove_file(&dep_info);
+                if !meta.is_file()
+                    || meta.nlink() != 1
+                    || path.extension().is_some_and(|e| e == "d")
+                    || age(FileTime::from_last_modification_time(&meta)) <= max_unused
+                {
+                    continue;
                 }
+                // Only what Cargo put there: an output has its dep-info.
+                let Some(stem) = path.file_stem() else {
+                    continue;
+                };
+                let dep_info = dir.join(stem).with_extension("d");
+                if !dep_info.is_file() {
+                    continue;
+                }
+                debug!("build.gc removing orphan output {}", path.display());
+                paths::remove_file(&path)?;
+                removed.count += 1;
+                removed.bytes += meta.len();
+                let _ = fs::remove_file(&dep_info);
             }
         }
     }
     #[cfg(not(unix))]
-    let _ = (target_dir, max_unused, removed);
+    let _ = (profile, max_unused, removed);
     Ok(())
 }
 
@@ -1000,6 +1246,7 @@ fn collect_orphan_outputs(
 fn collect_foreign_outputs(
     target_dir: &Path,
     max_unused: Duration,
+    orphan_max_unused: Duration,
     active_target_locks: &HashSet<PathBuf>,
     removed: &mut Removed,
 ) -> CargoResult<()> {
@@ -1079,16 +1326,20 @@ fn collect_foreign_outputs(
         if busy {
             continue;
         }
+        // A single link plus a .d file does not prove fork ownership.
+        // Only clean these under the same explicit opt-in and profile locks.
+        collect_orphan_outputs(&profile, orphan_max_unused, removed)?;
         for name in ["deps", "incremental", "build", ".fingerprint"] {
             let dir = profile.join(name);
             if !dir.is_dir() || age(newest_mtime_within(&dir, max_unused)) <= max_unused {
                 continue;
             }
-            let size = cargo_util::du(&dir, &[]).unwrap_or(0);
+            let mut usage = DiskUsage::default();
+            let size = usage.tree(&dir, None)?;
             debug!("build.gc removing foreign outputs {}", dir.display());
             paths::remove_dir_all(&dir)?;
             removed.count += 1;
-            removed.bytes += size;
+            removed.bytes += usage.reclaimable(size);
         }
     }
     Ok(())
@@ -1120,7 +1371,7 @@ fn collect_idle_projects(
         }
         let idle = age(last_project_use(&dir)?);
         if idle > settings.shared_max_unused {
-            remove_project(targets, &dir, removed)?;
+            remove_project(targets, &dir, Some(settings.shared_max_unused), removed)?;
             continue;
         }
         if idle > settings.max_unused {
@@ -1164,25 +1415,25 @@ fn evict_projects(
 ) -> CargoResult<()> {
     // Over the limit: projects built recently stay, so that switching between
     // more projects than fit does not rebuild them over and over.
-    let mut freed = 0;
+    let before = removed.bytes;
     let mut left = Vec::with_capacity(sized.len());
     for (dir, idle, size) in sized {
-        if total > max_size && idle > RECENT_PROJECT && remove_project(targets, &dir, removed)? {
+        if total > max_size
+            && idle > RECENT_PROJECT
+            && remove_project(targets, &dir, Some(RECENT_PROJECT), removed)?
+        {
             total = total.saturating_sub(size);
-            freed += size;
         } else {
-            left.push((dir, size));
+            left.push(dir);
         }
     }
     // A nearly full disk fails every build: then any project not being built
     // goes, least recently built first.
-    for (dir, size) in left {
-        if freed >= short_of_free {
+    for dir in left {
+        if removed.bytes - before >= short_of_free {
             break;
         }
-        if remove_project(targets, &dir, removed)? {
-            freed += size;
-        }
+        remove_project(targets, &dir, None, removed)?;
     }
     Ok(())
 }
@@ -1380,18 +1631,29 @@ fn strip_idle_project_locked(
     max_unused: Duration,
     removed: &mut Removed,
 ) -> CargoResult<()> {
-    let before = removed.bytes;
+    let before = removed.count;
     for profile in profile_dirs(dir)? {
-        for incremental in read_dirs(&profile.join("incremental"))? {
+        for incremental in incremental_dirs(&profile)? {
             remove_incremental(&incremental, removed)?;
+        }
+        for pkg in read_dirs(&profile.join("build"))? {
+            if !is_legacy_unit_dir(&pkg) {
+                for unit in read_dirs(&pkg)? {
+                    for incremental in incremental_dirs(&unit)? {
+                        remove_incremental(&incremental, removed)?;
+                    }
+                }
+            }
         }
     }
     let mut stale = Vec::new();
-    tmp_candidates(&dir.join("tmp"), TMP_DEPTH, max_unused, &mut stale)?;
+    temporary_candidates(dir, max_unused, &mut stale, removed)?;
     for c in stale {
-        remove(&c.path, c.package.as_deref(), removed)?;
+        if age(c.last_use) > max_unused {
+            c.remove(removed)?;
+        }
     }
-    if removed.bytes != before {
+    if removed.count != before {
         let _ = fs::remove_file(dir.join(SIZE_CACHE_FILE));
     }
     Ok(())
@@ -1419,11 +1681,37 @@ fn last_project_use(dir: &Path) -> CargoResult<FileTime> {
 /// `<profile>/.cargo-build-lock` or its `.cargo-checkout-lock-*`, which a
 /// build takes before any profile lock. It is first renamed away so that a
 /// build starting meanwhile gets a fresh, empty directory.
-fn remove_project(targets: &Path, dir: &Path, removed: &mut Removed) -> CargoResult<bool> {
+fn remove_project(
+    targets: &Path,
+    dir: &Path,
+    min_idle: Option<Duration>,
+    removed: &mut Removed,
+) -> CargoResult<bool> {
     let Some(mut locks) = try_lock_project_exclusive(dir)? else {
         return Ok(false);
     };
-    let size = build_dir_size(dir);
+    // A build may have finished since the scan. Only the emergency
+    // low-disk eviction pass intentionally ignores recency.
+    if let Some(min_idle) = min_idle
+        && age(last_project_use(dir)?) <= min_idle
+    {
+        return Ok(false);
+    }
+    // Whole-project eviction, including low-disk eviction, must not
+    // bypass snapshot grace. Keep all guards through the atomic rename.
+    let mut snapshot_locks = Vec::new();
+    let mut protected = false;
+    for path in snapshot_dirs(dir)? {
+        match expired_snapshot_lock(&path, removed) {
+            Ok(Some(lock)) => snapshot_locks.push(lock),
+            _ => protected = true,
+        }
+    }
+    if protected {
+        return Ok(false);
+    }
+    let mut usage = DiskUsage::default();
+    let size = usage.tree(dir, None)?;
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let trash = targets.join(format!(".{name}{REMOVING_SUFFIX}{}", std::process::id()));
     debug!("build.gc removing idle project {}", dir.display());
@@ -1437,10 +1725,11 @@ fn remove_project(targets: &Path, dir: &Path, removed: &mut Removed) -> CargoRes
         debug!("build.gc skipping {}: {e}", dir.display());
         return Ok(false);
     }
+    drop(snapshot_locks);
     drop(locks);
     paths::remove_dir_all(&trash)?;
     removed.projects += 1;
-    removed.bytes += size;
+    removed.bytes += usage.reclaimable(size);
     Ok(true)
 }
 
@@ -1448,12 +1737,25 @@ fn remove_project(targets: &Path, dir: &Path, removed: &mut Removed) -> CargoRes
 /// within `window`, this one included.
 fn record_build_size(root: &Path, bytes: u64, window: Duration) -> CargoResult<u64> {
     let path = root.join(BUILD_SIZES_FILE);
+    // Atomic replacement changes the data file's inode. Serialize the
+    // entire read-modify-write on a stable sibling across worktrees.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_added_extension("lock"))?;
+    flock::lock_exclusive(&lock)?;
+    let previous = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_secs();
-    let mut sizes = fs::read_to_string(&path)
-        .unwrap_or_default()
+    let mut sizes = previous
         .lines()
         .filter_map(|line| {
             let (time, bytes) = line.split_once(' ')?;
@@ -1466,7 +1768,7 @@ fn record_build_size(root: &Path, bytes: u64, window: Duration) -> CargoResult<u
         .iter()
         .map(|(time, bytes)| format!("{time} {bytes}\n"))
         .collect::<String>();
-    paths::write(&path, contents)?;
+    paths::write_atomic(&path, contents)?;
     Ok(sizes.iter().map(|(_, bytes)| *bytes).max().unwrap_or(0))
 }
 
@@ -1479,7 +1781,7 @@ fn profile_dirs(root: &Path) -> CargoResult<Vec<PathBuf>> {
     };
     let mut profiles = Vec::new();
     for dir in read_dirs(root)? {
-        if dir == root.join("tmp") {
+        if dir == root.join("tmp") || dir == root.join(TEST_STAGING) {
             continue;
         }
         if is_profile(&dir) {
@@ -1496,8 +1798,53 @@ fn profile_dirs(root: &Path) -> CargoResult<Vec<PathBuf>> {
 /// file so no concurrent `rustc` can start a new session in it mid-removal.
 /// The `.gc-lock` file itself is kept so lock inodes stay stable.
 fn remove_incremental(dir: &Path, removed: &mut Removed) -> CargoResult<u64> {
-    let Some(incremental_root) = dir.parent() else {
+    let Some(_inc_lock) = try_lock_incremental(dir, removed)? else {
         return Ok(0);
+    };
+    remove(dir, None, removed)
+}
+
+/// A killed rustc leaves `s-...-working` beside `s-....lock`. Don't let
+/// these occupy one of the retained slots indefinitely. Require both the
+/// crate lock and the original session lock, even for very old sessions.
+fn collect_abandoned_sessions(dir: &Path, removed: &mut Removed) -> CargoResult<()> {
+    const GRACE: Duration = Duration::from_secs(60 * 60);
+    for session in read_dirs(dir)? {
+        let Some(id) = session
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix("-working"))
+            .filter(|s| s.starts_with("s-"))
+        else {
+            continue;
+        };
+        if age(mtime(&session)) <= GRACE {
+            continue;
+        }
+        let Some(_inc_lock) = try_lock_incremental(dir, removed)? else {
+            return Ok(());
+        };
+        let lock = dir.join(format!("{id}.lock"));
+        let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&lock) else {
+            continue;
+        };
+        match flock::try_lock_exclusive(&file) {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => continue,
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        if super::locking::is_current_lock(&file, &lock)
+            && age(newest_mtime_within(&session, GRACE)) > GRACE
+        {
+            remove(&session, None, removed)?;
+        }
+    }
+    Ok(())
+}
+
+fn try_lock_incremental(dir: &Path, removed: &mut Removed) -> CargoResult<Option<fs::File>> {
+    let Some(incremental_root) = dir.parent() else {
+        return Ok(None);
     };
     let lock_path = incremental_gc_lock_path(incremental_root, crate_name(dir));
     let file = match fs::OpenOptions::new()
@@ -1508,7 +1855,7 @@ fn remove_incremental(dir: &Path, removed: &mut Removed) -> CargoResult<u64> {
         .open(&lock_path)
     {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             debug!(
                 "build.gc skipping {}: cannot open incremental lock {}: {e}",
@@ -1516,7 +1863,7 @@ fn remove_incremental(dir: &Path, removed: &mut Removed) -> CargoResult<u64> {
                 lock_path.display()
             );
             removed.skipped_in_use = true;
-            return Ok(0);
+            return Ok(None);
         }
     };
     match flock::try_lock_exclusive(&file) {
@@ -1527,19 +1874,26 @@ fn remove_incremental(dir: &Path, removed: &mut Removed) -> CargoResult<u64> {
                 dir.display()
             );
             removed.skipped_in_use = true;
-            return Ok(0);
+            return Ok(None);
         }
         Err(fs::TryLockError::Error(e)) => return Err(e.into()),
     }
-    // `_inc_lock` is held across `remove` until `dir` is gone.
-    let _inc_lock = file;
-    remove(dir, None, removed)
+    Ok(Some(file))
 }
 
 /// Removes a directory, returning the bytes freed. Skips build units another
 /// Cargo holds the lock of, and incremental dirs whose session a running
 /// rustc has locked (`s-*.lock`).
 fn remove(path: &Path, package: Option<&Path>, removed: &mut Removed) -> CargoResult<u64> {
+    remove_if(path, package, removed, || true)
+}
+
+fn remove_if(
+    path: &Path,
+    package: Option<&Path>,
+    removed: &mut Removed,
+    eligible: impl FnOnce() -> bool,
+) -> CargoResult<u64> {
     let lock_info = if let Some(pkg) = package {
         let lock_path = if pkg == path {
             pkg.join(GC_LOCK_FILE)
@@ -1565,7 +1919,46 @@ fn remove(path: &Path, package: Option<&Path>, removed: &mut Removed) -> CargoRe
     } else {
         None
     };
-    remove_with_file(path, package, removed, lock_info)
+    remove_with_file(path, package, removed, lock_info, eligible)
+}
+
+/// An absent lock is normal on old units. A lock we saw but could not
+/// inspect is not. Enumeration, opening, locking and revalidation must all
+/// succeed before deleting anything in this directory.
+fn lock_removal_files(dir: &Path) -> CargoResult<Vec<fs::File>> {
+    fn published_locks(dir: &Path) -> CargoResult<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_name() == ".lock" || path.extension().is_some_and(|ext| ext == "lock") {
+                anyhow::ensure!(
+                    entry.file_type()?.is_file(),
+                    "invalid lock {}",
+                    path.display()
+                );
+                paths.push(path);
+            }
+        }
+        paths.sort_unstable();
+        Ok(paths)
+    }
+    let paths = published_locks(dir)?;
+    let mut locks = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let file = fs::File::open(path)?;
+        flock::try_lock_exclusive(&file)?;
+        locks.push(file);
+    }
+    anyhow::ensure!(
+        paths == published_locks(dir)?
+            && paths
+                .iter()
+                .zip(&locks)
+                .all(|(path, file)| super::locking::is_current_lock(file, path)),
+        "directory locks changed during collection"
+    );
+    Ok(locks)
 }
 
 fn remove_with_file(
@@ -1573,6 +1966,7 @@ fn remove_with_file(
     package: Option<&Path>,
     removed: &mut Removed,
     lock_info: Option<(PathBuf, fs::File)>,
+    eligible: impl FnOnce() -> bool,
 ) -> CargoResult<u64> {
     let is_package = package == Some(path);
     let _gc_lock = if let Some((lock_path, file)) = lock_info {
@@ -1597,54 +1991,37 @@ fn remove_with_file(
     if is_package && !is_legacy_unit_dir(path) {
         return Ok(0);
     }
-    let mut lock_files = vec![path.join(".lock")];
-    if let Ok(entries) = fs::read_dir(path) {
-        lock_files.extend(entries.flatten().map(|e| e.path()).filter(|p| {
-            p.file_name().is_some_and(|n| n == ".lock")
-                || p.extension().is_some_and(|e| e == "lock")
-        }));
-    }
-    lock_files.sort_unstable();
-    lock_files.dedup();
-    // Held until the directory is gone.
-    let mut _locks = Vec::new();
-    let mut locked_paths = HashSet::default();
-    for lock_file in lock_files {
-        let Ok(file) = fs::File::open(&lock_file) else {
-            continue;
-        };
-        match flock::try_lock_exclusive(&file) {
-            Ok(()) => {
-                locked_paths.insert(lock_file);
-                _locks.push(file);
-            }
-            Err(fs::TryLockError::WouldBlock) => {
-                debug!("build.gc skipping {}: in use", path.display());
+    let mut guards = match lock_removal_files(path) {
+        Ok(guards) => guards,
+        Err(e) => {
+            debug!(
+                "build.gc skipping {}: cannot verify locks: {e}",
+                path.display()
+            );
+            removed.skipped_in_use = true;
+            return Ok(0);
+        }
+    };
+    // Deleting an entire unit also deletes embedded incremental sessions.
+    // Their rustc may still hold a session lock after its Cargo has exited.
+    if package.is_some() {
+        for inc in incremental_dirs(path)? {
+            let Some(crate_lock) = try_lock_incremental(&inc, removed)? else {
+                return Ok(0);
+            };
+            guards.push(crate_lock);
+            let Ok(session_locks) = lock_removal_files(&inc) else {
                 removed.skipped_in_use = true;
                 return Ok(0);
-            }
-            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            };
+            guards.extend(session_locks);
         }
     }
-    // Re-check for newly created session `*.lock` or `.lock` files.
-    if package.is_none() {
-        if let Ok(entries) = fs::read_dir(path) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let is_lock = p.file_name().is_some_and(|n| n == ".lock")
-                    || p.extension().is_some_and(|e| e == "lock");
-                if is_lock && !locked_paths.contains(&p) {
-                    debug!(
-                        "build.gc skipping {}: new session lock appeared",
-                        path.display()
-                    );
-                    removed.skipped_in_use = true;
-                    return Ok(0);
-                }
-            }
-        }
+    if !eligible() {
+        return Ok(0);
     }
-    let size = cargo_util::du(path, &[]).unwrap_or(0);
+    let mut usage = DiskUsage::default();
+    let size = usage.tree(path, None)?;
     debug!("build.gc removing {}", path.display());
     if is_package {
         // Keep GC lock files' inodes stable for builders waiting on them.
@@ -1666,7 +2043,7 @@ fn remove_with_file(
     }
     if size > 0 {
         removed.count += 1;
-        removed.bytes += size;
+        removed.bytes += usage.reclaimable(size);
     }
     Ok(size)
 }
@@ -1696,9 +2073,9 @@ fn collect_out_links(profile: &Path) {
     }
 }
 
-/// The size of a build-dir, without the hard links in [`OUT_LINKS_DIR`].
+/// The size of a build-dir, counting each linked artifact once.
 fn build_dir_size(dir: &Path) -> u64 {
-    cargo_util::du(dir, &[&format!("!{OUT_LINKS_DIR}")]).unwrap_or(0)
+    DiskUsage::default().tree(dir, None).unwrap_or(0)
 }
 
 /// The crate name of an `incremental/<crate>-<id>` directory.
@@ -1893,7 +2270,8 @@ mod tests {
                 &unit,
                 Some(&pkg),
                 &mut removed,
-                Some((lock_path.clone(), stale))
+                Some((lock_path.clone(), stale)),
+                || true,
             )
             .unwrap(),
             0
@@ -2274,6 +2652,9 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         let active = built_project(&tmp, "active-1", 0, 10);
         let idle = built_project(&tmp, "idle-1", 2, 10);
+        let embedded = idle.join("debug/build/foo/0123456789abcdef/incremental/foo-2abc");
+        fs::create_dir_all(&embedded).unwrap();
+        fs::write(embedded.join("session"), "data").unwrap();
 
         let mut removed = Removed::default();
         let settings = GcSettings {
@@ -2281,6 +2662,7 @@ mod tests {
             ..GcSettings::default()
         };
         collect_idle_projects(&tmp, &[], &settings, &mut removed).unwrap();
+        assert!(!embedded.exists());
         let result = (
             active.join("debug/incremental/foo-1abc").exists(),
             idle.join("debug/incremental/foo-1abc").exists(),
@@ -2334,6 +2716,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         let projects = [("old-1", 9), ("recent-1", 2), ("newest-1", 1)].map(|(name, hours)| {
             let dir = built_project(&tmp, name, 0, 1);
+            filetime::set_file_mtime(dir.join(BUILD_SIZES_FILE), hours_ago(hours as i64)).unwrap();
             (dir, Duration::from_secs(hours * 3600), 100)
         });
         let left = |projects: &[(PathBuf, Duration, u64)]| {
@@ -2365,6 +2748,15 @@ mod tests {
         fs::create_dir_all(&links).unwrap();
         fs::write(unit.join("libbar.rlib"), "12345").unwrap();
         fs::hard_link(unit.join("libbar.rlib"), links.join("libbar.rlib")).unwrap();
+        let second = unit.parent().unwrap().join("test-bin");
+        fs::create_dir_all(&second).unwrap();
+        fs::hard_link(unit.join("libbar.rlib"), second.join("libbar.rlib")).unwrap();
+        assert_eq!(
+            DiskUsage::default()
+                .unit_artifacts(unit.parent().unwrap())
+                .unwrap(),
+            5
+        );
         assert_eq!(build_dir_size(tmp.path()), 5);
     }
 
@@ -2421,6 +2813,7 @@ mod tests {
         collect_foreign_outputs(
             &tmp,
             Duration::from_secs(3600),
+            DEFAULT_MAX_UNUSED,
             &HashSet::default(),
             &mut removed,
         )
@@ -2516,7 +2909,7 @@ mod tests {
 
         let mut removed = Removed::default();
         let day = Duration::from_secs(24 * 3600);
-        collect_orphan_outputs(&tmp.join("target"), day, &mut removed).unwrap();
+        collect_orphan_outputs(&profile, day, &mut removed).unwrap();
         let result = (
             orphan.exists(),
             orphan.with_extension("d").exists(),
@@ -2576,6 +2969,345 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&tmp);
         assert_eq!(result, (false, true, false));
+    }
+
+    #[test]
+    fn only_complete_single_checkout_records_allow_supersession() {
+        let dir = tempfile::tempdir().unwrap();
+        let users = dir.path().join(USERS_FILE);
+        assert!(!used_only_by(dir.path(), "ours"));
+        for invalid in [b"".as_slice(), b"ours", b"ours\nother\n", b"\xff\n"] {
+            fs::write(&users, invalid).unwrap();
+            assert!(!used_only_by(dir.path(), "ours"));
+        }
+        fs::write(&users, "ours\nours\n").unwrap();
+        assert!(used_only_by(dir.path(), "ours"));
+    }
+
+    #[test]
+    fn concurrent_build_sizes_preserve_every_sample() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for bytes in 1..=8 {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    record_build_size(root, bytes, DEFAULT_MAX_UNUSED).unwrap();
+                });
+            }
+        });
+        let log = fs::read_to_string(root.join(BUILD_SIZES_FILE)).unwrap();
+        let mut sizes: Vec<u64> = log
+            .lines()
+            .map(|line| line.split_once(' ').unwrap().1.parse().unwrap())
+            .collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, (1..=8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn project_eviction_rechecks_recency_after_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = built_project(root.path(), "revived", 10, 42);
+        let mut removed = Removed::default();
+        let idle = age(last_project_use(&dir).unwrap());
+        record_build_size(&dir, 42, DEFAULT_MAX_UNUSED).unwrap();
+        assert!(
+            !remove_project(
+                root.path(),
+                &dir,
+                Some(DEFAULT_SHARED_MAX_UNUSED),
+                &mut removed
+            )
+            .unwrap()
+        );
+        evict_projects(
+            root.path(),
+            vec![(dir.clone(), idle, 42)],
+            42,
+            0,
+            0,
+            &mut removed,
+        )
+        .unwrap();
+        assert!(dir.is_dir());
+        assert_eq!(removed.projects, 0);
+    }
+
+    #[test]
+    fn snapshot_gc_respects_lock_grace_and_budget_as_a_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snapshot = tmp.path().join("tmp/.cargo-test-run-example");
+        let bins = snapshot.join("bins");
+        fs::create_dir_all(&bins).unwrap();
+        let binary = bins.join("test");
+        fs::write(&binary, "test binary").unwrap();
+        let lock_path = snapshot.join("snapshot.lock");
+        let lock = fs::File::create(&lock_path).unwrap();
+        flock::lock_exclusive(&lock).unwrap();
+        for path in [&binary, &bins] {
+            filetime::set_file_mtime(path, days_ago(5)).unwrap();
+        }
+        let gc = |max_size| {
+            let mut removed = Removed::default();
+            collect(
+                tmp.path(),
+                &HashSet::default(),
+                0,
+                FileTime::now(),
+                &GcSettings {
+                    max_size,
+                    ..GcSettings::default()
+                },
+                None,
+                &mut removed,
+            )
+            .unwrap();
+            removed
+        };
+        // Fresh parent, stale child. Recursing here would bypass the lock.
+        gc(MaxSize::Bytes(0));
+        assert!(binary.exists());
+        drop(lock);
+        gc(MaxSize::Bytes(0));
+        assert!(binary.exists(), "fresh orphan needs a grace period");
+
+        // Older than the grace period, younger than max-unused.
+        for path in [&snapshot, &lock_path] {
+            filetime::set_file_mtime(path, hours_ago(2)).unwrap();
+        }
+        let lock = fs::OpenOptions::new().write(true).open(&lock_path).unwrap();
+        flock::lock_exclusive(&lock).unwrap();
+        assert!(gc(MaxSize::Bytes(0)).skipped_in_use);
+        assert!(binary.exists());
+        drop(lock);
+        // Even if the files are old, the first observation after unlock
+        // must start a fresh grace period.
+        gc(MaxSize::Bytes(0));
+        assert!(binary.exists());
+        let marker = snapshot.join(ORPHAN_MARKER);
+        assert!(marker.is_file());
+        filetime::set_file_mtime(&marker, hours_ago(2)).unwrap();
+        gc(MaxSize::None);
+        assert!(binary.exists());
+        assert_eq!(gc(MaxSize::Bytes(0)).count, 1);
+        assert!(!snapshot.exists());
+        assert!(read_dirs(&tmp.path().join("tmp")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn staging_and_whole_project_eviction_respect_unlocked_grace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = built_project(tmp.path(), "old", 14, 10);
+        let stage = project.join(TEST_STAGING);
+        let snapshot = stage.join(".cargo-test-run-interrupted");
+        let other = stage.join("unrelated");
+        fs::create_dir_all(&snapshot).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let lock = fs::File::create(snapshot.join("snapshot.lock")).unwrap();
+        fs::write(snapshot.join("test"), [0u8; 100]).unwrap();
+        for path in [
+            snapshot.join("snapshot.lock"),
+            snapshot.join("test"),
+            snapshot.clone(),
+        ] {
+            filetime::set_file_mtime(path, days_ago(8)).unwrap();
+        }
+        let mut removed = Removed::default();
+        flock::lock_exclusive(&lock).unwrap();
+        strip_idle_project(&project, DEFAULT_MAX_UNUSED, &mut removed).unwrap();
+        assert!(snapshot.join("test").exists());
+        assert!(!snapshot.join(ORPHAN_MARKER).exists());
+        drop(lock);
+        // Emergency low-disk eviction is also subject to the grace period.
+        assert!(!remove_project(tmp.path(), &project, None, &mut removed).unwrap());
+        assert!(snapshot.join(ORPHAN_MARKER).is_file());
+        assert!(!remove_project(tmp.path(), &project, None, &mut removed).unwrap());
+        filetime::set_file_mtime(snapshot.join(ORPHAN_MARKER), hours_ago(2)).unwrap();
+        strip_idle_project(&project, DEFAULT_MAX_UNUSED, &mut removed).unwrap();
+        assert!(!snapshot.exists());
+        assert!(other.exists());
+        assert!(remove_project(tmp.path(), &project, None, &mut removed).unwrap());
+    }
+
+    #[test]
+    fn staging_participates_in_budget_after_grace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join(TEST_STAGING);
+        let snapshot = staging.join(".cargo-test-run-1");
+        fs::create_dir_all(&snapshot).unwrap();
+        fs::write(snapshot.join("snapshot.lock"), "").unwrap();
+        fs::write(snapshot.join("payload"), [0u8; 100]).unwrap();
+        let gc = || {
+            collect(
+                tmp.path(),
+                &HashSet::default(),
+                0,
+                FileTime::now(),
+                &GcSettings {
+                    max_size: MaxSize::Bytes(50),
+                    ..GcSettings::default()
+                },
+                None,
+                &mut Removed::default(),
+            )
+            .unwrap()
+        };
+        assert!(gc());
+        assert!(snapshot.exists());
+        filetime::set_file_mtime(snapshot.join(ORPHAN_MARKER), hours_ago(2)).unwrap();
+        assert!(!gc());
+        assert!(!snapshot.exists());
+    }
+
+    #[test]
+    fn unverified_locks_and_live_embedded_sessions_protect_the_unit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path();
+        let unit = pkg.join("0123456789abcdef");
+        let bad_lock = unit.join("unexpected.lock");
+        fs::create_dir_all(&bad_lock).unwrap();
+        fs::write(unit.join("output"), "built").unwrap();
+        let mut removed = Removed::default();
+        assert_eq!(remove(&unit, Some(pkg), &mut removed).unwrap(), 0);
+        assert!(removed.skipped_in_use);
+        assert!(unit.join("output").is_file());
+        fs::remove_dir(&bad_lock).unwrap();
+        let inc = unit.join("incremental/foo-1");
+        fs::create_dir_all(&inc).unwrap();
+        let held = fs::File::create(inc.join("s-1.lock")).unwrap();
+        flock::lock_exclusive(&held).unwrap();
+        assert_eq!(remove(&unit, Some(pkg), &mut removed).unwrap(), 0);
+        assert!(unit.join("output").is_file());
+        drop(held);
+        assert_eq!(remove(&unit, Some(pkg), &mut removed).unwrap(), 5);
+        assert!(!unit.exists());
+    }
+
+    #[test]
+    fn lru_does_not_credit_links_still_in_the_budget() {
+        for limit in [MaxSize::Bytes(100), MaxSize::Auto] {
+            let tmp = tempfile::tempdir().unwrap();
+            let pkg = tmp.path().join("debug/build/foo");
+            let live = pkg.join("1111111111111111");
+            let old = pkg.join("2222222222222222");
+            let next = pkg.join("3333333333333333");
+            for (unit, hours) in [(&live, 0), (&old, 3), (&next, 2)] {
+                fs::create_dir_all(unit).unwrap();
+                touch(&unit.join(LAST_USE_FILE), hours_ago(hours)).unwrap();
+            }
+            fs::write(live.join("lib"), [0; 100]).unwrap();
+            fs::hard_link(live.join("lib"), old.join("lib")).unwrap();
+            fs::write(next.join("lib"), [0; 100]).unwrap();
+            let mut removed = Removed::default();
+            let over = collect(
+                tmp.path(),
+                &HashSet::from_iter([live.clone()]),
+                50,
+                FileTime::now(),
+                &GcSettings {
+                    max_size: limit,
+                    ..GcSettings::default()
+                },
+                None,
+                &mut removed,
+            )
+            .unwrap();
+            assert!(!over);
+            assert!(!old.exists() && !next.exists());
+            assert!(live.join("lib").exists());
+            assert_eq!(removed.bytes, 100);
+        }
+    }
+
+    #[test]
+    fn only_last_link_frees_bytes_even_across_collections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first");
+        let last = tmp.path().join("last");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&last).unwrap();
+        fs::write(first.join("lib"), [0; 100]).unwrap();
+        fs::hard_link(first.join("lib"), first.join("alias")).unwrap();
+        fs::hard_link(first.join("lib"), last.join("lib")).unwrap();
+        let mut removed = Removed::default();
+        remove(&first, None, &mut removed).unwrap();
+        assert_eq!(removed.bytes, 0);
+        remove(&last, None, &mut removed).unwrap();
+        assert_eq!(removed.bytes, 100);
+    }
+
+    #[test]
+    fn abandoned_sessions_need_both_locks_and_grace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("foo-123");
+        let working = dir.join("s-abc-123-working");
+        let committed = dir.join("s-abc-123-final");
+        for path in [&working, &committed] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let file = fs::File::create(dir.join("s-abc-123.lock")).unwrap();
+        let gc = || collect_abandoned_sessions(&dir, &mut Removed::default()).unwrap();
+        gc();
+        assert!(working.exists());
+        filetime::set_file_mtime(&working, hours_ago(2)).unwrap();
+        flock::lock_exclusive(&file).unwrap();
+        gc();
+        assert!(working.exists());
+        drop(file);
+        let held = lock_incremental_crate_shared(tmp.path(), "foo").unwrap();
+        gc();
+        assert!(working.exists());
+        drop(held);
+        gc();
+        assert!(!working.exists());
+        assert!(committed.exists());
+    }
+
+    #[test]
+    fn embedded_incremental_is_separate_from_artifacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("debug");
+        let unit = profile.join("build/foo/0123456789abcdef");
+        let inc = unit.join("incremental/foo-123");
+        let out = unit.join("out/incremental");
+        fs::create_dir_all(&inc).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("actual-output"), [0; 32]).unwrap();
+        fs::write(inc.join("session"), [0; 4096]).unwrap();
+        for p in [inc.join("session"), inc.clone()] {
+            filetime::set_file_mtime(p, hours_ago(2)).unwrap();
+        }
+        assert_eq!(DiskUsage::default().unit_artifacts(&unit).unwrap(), 32);
+        assert_eq!(DiskUsage::default().profile(&profile, true).unwrap(), 32);
+        assert_eq!(DiskUsage::default().profile(&profile, false).unwrap(), 4128);
+        let gc = |max_size| {
+            let mut removed = Removed::default();
+            collect(
+                tmp.path(),
+                &HashSet::from_iter([unit.clone()]),
+                16,
+                FileTime::now(),
+                &GcSettings {
+                    max_size,
+                    ..GcSettings::default()
+                },
+                None,
+                &mut removed,
+            )
+            .unwrap()
+        };
+        assert!(!gc(MaxSize::Auto));
+        assert!(inc.exists());
+        let held = lock_incremental_crate_shared(&unit.join("incremental"), "foo").unwrap();
+        assert!(gc(MaxSize::Bytes(32)));
+        assert!(inc.exists());
+        drop(held);
+        assert!(!gc(MaxSize::Bytes(32)));
+        assert!(!inc.exists());
+        assert!(out.join("actual-output").exists());
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use anyhow::bail;
 use cargo_util::ProcessBuilder;
 use cargo_util::Sha256;
-use cargo_util::collections::HashMap;
+use cargo_util::collections::{HashMap, HashSet};
 use cargo_util::paths;
 use serde::Serialize;
 
@@ -302,6 +302,7 @@ pub fn translate_dep_info(
     rustc_cmd: &ProcessBuilder,
     allow_package: bool,
     env_config: &Arc<HashMap<String, OsString>>,
+    shared: Option<(&HashSet<PathBuf>, filetime::FileTime)>,
 ) -> CargoResult<()> {
     let depinfo = parse_rustc_dep_info(rustc_dep_info)?;
 
@@ -381,6 +382,25 @@ pub fn translate_dep_info(
         let Some((path_type, path)) = serialize_path(file) else {
             continue;
         };
+        // An older mtime in a different checkout proves nothing about
+        // workspace inputs outside the package hash (e.g. clippy.toml).
+        // Reuse the dep-info checksum field, even in mtime mode. Never
+        // attest to bytes that might have changed while rustc was running.
+        let checksum_info = checksum_info.or_else(|| {
+            let (own_files, started) = shared?;
+            let file = match path_type {
+                DepInfoPathType::WorkspaceRootRelative => ws_root.join(&path),
+                DepInfoPathType::PackageRootRelative => pkg_root.join(&path),
+                DepInfoPathType::BuildRootRelative => return None,
+            };
+            if own_files.contains(&file) {
+                return None;
+            }
+            let input = std::fs::File::open(&file).ok()?;
+            let len = input.metadata().ok()?.len();
+            let checksum = Checksum::compute(ChecksumAlgo::Blake3, input).ok()?;
+            (paths::mtime(&file).ok()? < started).then_some((len, checksum))
+        });
         on_disk_info.files.push((
             path_type,
             path,

@@ -171,7 +171,9 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   by the content of its files instead of the checkout it is in, so a new
   worktree of the same commit reuses every crate another worktree built, and
   switching back to a branch reuses what it built before. Editing a test or a
-  binary rebuilds only that target. A build script's run is shared too,
+  binary rebuilds only that target. Workspace inputs outside the package,
+  such as a root `clippy.toml`, are checked by content across worktrees.
+  Different Clippy arguments keep separate cached units. A build script's run is shared too,
   by the content of what its `rerun-if-changed` and `rerun-if-env-changed`
   name. Crates whose build script prints neither, names the checkout or
   watches a missing file or Git's, and crates that read their own path
@@ -199,18 +201,21 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   uses them. A shared dependency rebuilt because something below it changed
   (a `cargo update`, another project's lockfile, a new snapshot of a git
   dependency) keeps only its newest build for the week; the older ones go
-  after a day. Directories in `CARGO_TARGET_TMPDIR` nothing wrote to for a
-  day go too, and so do binaries in `./target` whose build unit was removed
-  (they would otherwise keep its whole size), and so do `deps/`,
-  `incremental/`, `build/` and `.fingerprint/` in `./target`, which only the
-  stock Cargo writes, once nothing has written to them for an hour. Nothing a
-  running build has locked is removed.
+  after a day. Stale test directories in `CARGO_TARGET_TMPDIR` also age out.
+  Automatic cleanup of old files in `./target` requires
+  `build.gc.clean-foreign-outputs = true`. This covers stock Cargo cache
+  directories and, on Unix, single-link binaries and libraries with a
+  matching `.d` file. Keep it disabled when sharing a checkout with stock Cargo.
 - **No duplicate object files on macOS.** Debuggers and backtraces read the
   objects inside each rlib, so the loose copies rustc leaves beside it are
   removed.
 - **Worktrees build at the same time.** Fine-grained locking is on. When two
   builds need the same dependency at once, one compiles it and the other
-  reuses the result, showing `Blocking` while it waits.
+  reuses the result, showing `Blocking` while it waits. A build waiting to
+  repoint a shared output directory releases its admission slot. In shared
+  mode, `cargo clean` refuses to remove files while another build or test
+  uses the project, even from a different worktree. `cargo clean --dry-run`
+  remains available.
 - **Less debug info in dev builds.** Line tables for workspace members, none
   for dependencies. A `debug` setting in your profile still wins.
 - **Metadata stored once on nightly.** An rlib normally carries a copy of its
@@ -231,8 +236,26 @@ projects-max-size = "50 GiB"  # all other projects together; or "none"
 max-unused = "1 day"
 shared-max-unused = "7 days"  # shared dependencies and idle projects
 frequency = "1 hour"  # or "always", "never"
+clean-foreign-outputs = false
 enabled = true
 ```
+
+`max-size = "auto"` budgets twice the largest recent build, excluding
+incremental data from both the measurement and the limit. To include both
+profile and per-unit incremental directories, set an explicit size such as
+`"60 GiB"`. Collection runs after successful builds at the configured
+frequency. Live units, locks and test snapshots can temporarily keep
+usage above the limit. GC waits at least an hour after it first finds a
+test snapshot unlocked, including snapshots left in staging. This gives
+a test process time to finish if its parent Cargo was killed. Hard links
+count once within the budget. GC reports logical bytes freed only after
+the last link is removed.
+
+Integration tests and benchmarks use a stable, per-unit executable for
+`CARGO_BIN_EXE_*`. A concurrent build can replace `target/debug/<bin>`
+without changing the executable a running test launches. If two test runs
+need different generations of the same binary in the same unit, the second
+reports the conflict. Retry it after the first test finishes.
 
 `CARGO_SHARED_DEPS=0` keeps dependencies in the project's build directory;
 `CARGO_CHECK_SHARED_DEPS=0` only checks them in `cargo check`;

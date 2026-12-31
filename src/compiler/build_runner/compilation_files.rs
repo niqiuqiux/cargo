@@ -314,10 +314,21 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
         self.metas[unit]
     }
 
-    /// Gets the short hash based only on the `PackageId`.
+    /// Gets the short hash used by documentation targets.
     /// Used for the directory hash when `Metadata::pkg_dir` returns `None`.
     fn target_short_hash(&self, unit: &Unit) -> String {
         let hashable = unit.pkg.package_id().stable_hash(self.ws.root(), false);
+        // Multiple documentable targets of one package can run at once.
+        // Each needs a distinct LockKey even within one Cargo process.
+        if !features::is_fork_defaults_disabled() {
+            return util::short_hash(&(
+                METADATA_VERSION,
+                hashable,
+                unit.target.name(),
+                unit.target.kind(),
+                unit.mode,
+            ));
+        }
         util::short_hash(&(METADATA_VERSION, hashable))
     }
 
@@ -1033,6 +1044,18 @@ fn compute_metadata(
     }
     if let Some(content_hash) = content_hash {
         content_hash.hash(&mut unit_id_hasher);
+    }
+    if !features::is_fork_defaults_disabled()
+        && let Some(args) = build_runner.clippy_args(unit)
+    {
+        ("CLIPPY_ARGS", args).hash(&mut unit_id_hasher);
+    }
+    // Old tests may have embedded the mutable target/<profile> path.
+    if super::artifact::test_bin_dependencies(unit, build_runner.unit_deps(unit))
+        .next()
+        .is_some()
+    {
+        "unit-local-test-binaries".hash(&mut unit_id_hasher);
     }
     // Mix in the target-metadata of all the dependencies of this target.
     let mut dep_unit_id_hashes = deps_metadata.iter().map(|m| m.unit_id).collect::<Vec<_>>();

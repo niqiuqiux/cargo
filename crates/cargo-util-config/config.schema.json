@@ -650,7 +650,7 @@
           ]
         },
         "max-size": {
-          "description": "When the build-dir grows past this size, least recently used build\nunits are removed until it fits. `\"none\"` disables the size limit;\n`\"auto\"` (the default) bounds non-incremental artifacts (`build/`,\n`deps/`, `.fingerprint/`, `tmp/`) to twice the largest build within\n`max-unused`, while profile-level `incremental/` caches are bounded\nindependently by `keep-incremental` and `max-unused`. An explicit byte\nlimit caps the entire build-dir (including `incremental/`), evicting\nstale build artifacts before hot incremental caches.",
+          "description": "Remove least recently used units after a build when the cache exceeds\nthis size. `\"none\"` disables the size limit. `\"auto\"` (the default) budgets\ntwice the largest recent build, excluding both profile and unit-local\nincremental data. An explicit byte limit also counts incremental data.\nLive units and protected test snapshots can temporarily exceed the limit.",
           "type": [
             "string",
             "null"
@@ -694,7 +694,7 @@
           "minimum": 0
         },
         "clean-foreign-outputs": {
-          "description": "Whether to remove target-dir subdirectories left by stock Cargo\n(`deps/`, `incremental/`, `build/`, `.fingerprint/`). Defaults to\n`false` so mixed official/fork workflows never delete official caches\nunexpectedly.",
+          "description": "Allow automatic cleanup of stock Cargo directories and stale single-link\noutputs with dep-info in the target directory. Defaults to `false` because\nthese outputs may belong to another Cargo installation.",
           "type": [
             "boolean",
             "null"
